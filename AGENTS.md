@@ -230,7 +230,12 @@ Rules of thumb:
    charge it again from your server**. `charged: true` is captured,
    `"requires_action"` means 3-D Secure first (send the buyer to
    `redirectUrl`), and `"succeeded"` with `charged: false` is an authorized
-   hold that your server captures. Only a `token` with none of those three
+   hold that your server captures. Capture it with the payment the session
+   names (`sessions.get(sessionId).paymentIntentId` while `paymentStatus` is
+   `"held"`), never with an id that came through the browser, and only from
+   your shop's own system (`checkout-embedded`'s `POST /api/capture` is off
+   unless `VON_PAY_SHOP_TOKEN` is set, and takes it only as a bearer token).
+   Only a `token` with none of those three
    fields is a plain token that you charge server-side (guardrail 3).
    `checkout-embedded` handles every branch and keeps Pay off once a payment
    is placed.
@@ -359,6 +364,13 @@ reintroduce them.
   charge. The announced cut-off (28 October 2026) has passed: the API may refuse
   a payment-intent create without one (`400 idempotency_key_required`, nothing
   is charged), and some payment connections already do.
+- A failed charge moved no money ONLY when the API answered a 4xx other than
+  `408`, `409` or `499`, and `nextAction` is not `"reconcile"`. A `409` (for
+  example `charge_already_in_flight`) means another attempt exists on this
+  payment and may have charged the card. Treat it, a 5xx, a timeout and a
+  dropped connection as "may have charged": never retry with a new card or a
+  new idempotency key. Hold the order until the payment is read back or the
+  webhook says. `checkout-embedded` and `funnel-one-click-node` do this.
 - Keep the staff sign-in. In `checkout-paybylink-nextjs` and
   `platform-integrator-nextjs`, `proxy.ts` puts every page and route behind
   HTTP Basic auth with `ADMIN_TOKEN`, except the buyer's return page,

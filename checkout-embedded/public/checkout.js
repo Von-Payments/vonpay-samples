@@ -219,9 +219,10 @@ async function main() {
       // AUTHORIZED AND HELD (a session created with captureMethod: "manual").
       // The funds are reserved on the card; nothing is taken until YOUR server
       // captures the payment intent. No webhook fires for a hold: this result
-      // is the signal. Before capturing, read the payment intent with your
-      // secret key and check its metadata.session_id is this checkout's
-      // session (the id came through the buyer's browser). Capture promptly:
+      // is the signal. Capture from your server with the payment the SESSION
+      // names (sessions.get(sessionId).paymentIntentId while paymentStatus is
+      // "held"; see POST /api/capture), never with the id shown here, which
+      // came through the buyer's browser. Capture promptly:
       // a hold commonly lapses after about 7 days, sooner for some cards, with
       // no notice. Any token here was used in the hold.
       showStatus(
@@ -279,6 +280,16 @@ async function main() {
             "Your bank wants to verify this payment (3-D Secure). This sample cannot complete a bank check, so the payment was not finished. Use a card that needs no check, or see the payment-intents-3ds sample.",
           );
           lockPay("Bank check needed");
+          return;
+        }
+        if (body.outcome === "held") {
+          // Authorized and held (a manual-capture charge). No webhook fires for
+          // a hold: the shop captures it when it ships (POST /api/capture).
+          showStatus(
+            "success",
+            `Payment authorized on ${escapeHtml(brandLine(result))} and held (payment intent <code>${escapeHtml(body.intent_id)}</code>). Nothing is taken until the shop captures it.`,
+          );
+          lockPay("Authorized");
           return;
         }
         showStatus(

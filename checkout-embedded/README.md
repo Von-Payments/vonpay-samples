@@ -32,6 +32,10 @@ app.ts               The routes:
                                                    the same browser gets the same one
                        POST /api/charge          → charges a vp_pmt_* token,
                                                    at most once per checkout
+                       POST /api/capture         → captures a session's held
+                                                   payment (manual capture); off
+                                                   unless VON_PAY_SHOP_TOKEN is set,
+                                                   called by your order system
                        (static files from ./public)
 
 public/index.html    Loads vora.js from the CDN; card mount + Pay button.
@@ -96,6 +100,11 @@ browser can only charge its own checkout. `POST /api/charge` then:
   the second charge. Each refusal says `outcome_unknown: true`, and the page
   then tells the buyer not to pay again. A confirmed decline does not block
   the next attempt.
+- treats a `409` from the API as "may have charged", never as a refusal. A
+  `409` means another attempt exists on this payment: one with the same key
+  still running (`charge_already_in_flight`), or a payment this checkout
+  already placed. Unlocking the checkout there would let a new card (a new
+  key) charge the buyer twice.
 
 Before deploying a route like `/api/charge`, rate-limit it (per buyer and per
 IP) and put bot / card-testing protection in front of it: it moves money with
@@ -107,9 +116,33 @@ your secret key on every call. Behind a TLS-terminating proxy you run, set
 `POST /api/create-session` returns the same session and the one-charge lock
 covers it. This stays true after a payment, because the server cannot tell
 whether the browser saw the answer. The route makes a new checkout only when
-the cookie is missing, or when the session expired with no payment on it. To
-try another payment in this demo, clear the `embedded_checkout` cookie or
-restart the server.
+the cookie is missing, or when the session expired with no payment on it. The
+card form can charge at submit without this server seeing it, so before it
+replaces an expired checkout the server reads the old session with the secret
+key (`sessions.get`) and starts over only when the API says nothing was paid
+or held and no payment was started (`expiredFrom` is `pending`, `failed` or
+`authentication_cancelled`; `processing` means a payment was started and its
+outcome was never reported). If that read fails, the buyer keeps the old
+checkout. To try another payment in this demo, clear the `embedded_checkout`
+cookie or restart the server.
+
+**Holds (manual capture).** On a session created with
+`captureMethod: "manual"`, the buyer's payment is authorized and held, and no
+webhook fires for a hold. Your shop takes the money with `POST /api/capture`
+when it ships. The route is **off** unless you set `VON_PAY_SHOP_TOKEN` (at
+least 32 characters, for example `openssl rand -hex 32`), and
+then it answers only a caller that sends `Authorization: Bearer <token>`: your
+order system, never the buyer's browser. (A buyer who could call it could take
+their own hold early, before your review or stock check.) The body names the
+session your order recorded, `{ "session_id": "vp_cs_..." }`. The route reads
+that session with the secret key and captures only the payment the session
+names (`paymentIntentId`), only while its `paymentStatus` is `held`; it never
+takes a payment id from the request. A repeat of an attempt reuses its
+idempotency key, so a lost answer cannot capture twice; only after the API
+answers a refusal does the next attempt get a new key. A hold commonly lapses
+after about 7 days (sooner for some cards), with no notice. This sample's
+sessions use automatic capture; the route is here for the manual-capture case.
+Keep the token out of pages and logs, and rate-limit the route.
 
 `POST /api/create-session` is a dev stub. It needs no sign-in, and it adds an
 entry to an in-memory map. At 10,000 entries, checkouts that took no money and
