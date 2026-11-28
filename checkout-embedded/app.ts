@@ -7,7 +7,7 @@
  * See server.ts for what each route does and which env vars it reads.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type Express, type Request, type Response } from "express";
@@ -54,6 +54,12 @@ export interface AppDeps {
    * server still forbids framing (`frame-ancestors 'none'`), and nothing else.
    */
   contentSecurityPolicy?: string;
+  /**
+   * Turns on `POST /api/capture` (manual-capture holds). The caller must send
+   * `Authorization: Bearer <shopToken>`: it is YOUR shop's order system, never
+   * the buyer's browser. Unset (the default): the route is off (404).
+   */
+  shopToken?: string;
 }
 
 // ───────────────────────────────────────────────────────────────────────
@@ -79,6 +85,8 @@ interface CheckoutRecord {
    * was recorded. Money may have moved: no further charge on this checkout.
    */
   chargeUnresolved?: boolean;
+  /** `POST /api/create-session` is deciding whether to replace this checkout. */
+  replacing?: boolean;
 }
 
 const COOKIE = "embedded_checkout";
@@ -129,6 +137,39 @@ function canStartOver(checkout: CheckoutRecord, marginMs = 0): boolean {
   return checkout.intentId === undefined || checkout.lastChargeFailed === true;
 }
 
+/**
+ * The card form can charge at submit (a charge-and-save session) without this
+ * server ever seeing an intent id, so `canStartOver` alone cannot know the
+ * buyer already paid. Before replacing an expired checkout, read its session
+ * with the secret key and start over only when the API says no payment can be
+ * on it: nothing was paid or held, and it expired with no payment started
+ * (`pending`), after a declined last attempt (`failed`), or after staff
+ * cancelled a bank check (`authentication_cancelled`). `processing` means a
+ * payment was started and its outcome never reported: not "nothing was
+ * charged". A failed read keeps the old checkout: the buyer is not offered a
+ * second payment on a guess. (The API's `paymentRecorded` flag, which can lead
+ * `paymentStatus`, comes only on a conflict reply, not on this read, so the
+ * guard also requires that the session names no payment intent at all.)
+ */
+async function sessionHoldsNoPayment(client: CheckoutClient, sessionId: string): Promise<boolean> {
+  try {
+    const session = await client.sessions.get(sessionId);
+    return (
+      session.status === "expired" &&
+      session.paymentStatus === "unpaid" &&
+      // Explicitly null: no payment intent was ever created on the session.
+      // Absent means a server that does not send the field: unknown, not "none".
+      session.paymentIntentId === null &&
+      (session.expiredFrom === "pending" ||
+        session.expiredFrom === "failed" ||
+        session.expiredFrom === "authentication_cancelled")
+    );
+  } catch (err) {
+    logUpstreamError("session read before starting over", err);
+    return false;
+  }
+}
+
 export function createApp({
   client,
   publishableKey,
@@ -136,6 +177,7 @@ export function createApp({
   trustProxy = false,
   maxCheckouts = 10_000,
   contentSecurityPolicy = "frame-ancestors 'none'",
+  shopToken,
 }: AppDeps): Express {
   const app = express();
   app.set("trust proxy", trustProxy);
@@ -158,6 +200,10 @@ export function createApp({
   // the lock that stops a second charge. The cap protects this process's
   // memory; it is not a rate limit.
   let lastLook = 0;
+  // ⚠ Limit: freeing at the cap reads no session. A checkout the card form
+  // charged at submit (this server holds no intent id for it) is freed 5 days
+  // after its session expired, past the time a late payment can still land. A
+  // real shop keeps the order row instead, and never frees a paid order.
   function hasRoomForCheckout(): boolean {
     // At most one look a second: while the store is full of recent orders, a look frees nothing.
     if (checkouts.size >= maxCheckouts && Date.now() - lastLook >= 1_000) {
@@ -209,14 +255,39 @@ export function createApp({
    */
   app.post("/api/create-session", async (req: Request, res: Response) => {
     const open = readCheckout(req);
-    if (open !== undefined && !canStartOver(open)) {
-      res.status(200).json({ session_id: open.sessionId });
-      return;
+    if (open !== undefined) {
+      // Two tabs or a double click must not both replace the same checkout:
+      // the one that loses the race would hold a session the server no longer
+      // tracks. The flag stays set from the session read until the new
+      // checkout is stored (it is cleared below only if no new one was made),
+      // and meanwhile the others get the same session.
+      let replace = false;
+      if (open.replacing !== true && canStartOver(open)) {
+        open.replacing = true;
+        replace = await sessionHoldsNoPayment(client, open.sessionId); // never throws
+        if (!replace) open.replacing = false;
+      }
+      if (!replace) {
+        res.status(200).json({ session_id: open.sessionId });
+        return;
+      }
     }
+    let replaced = false;
+    try {
+      replaced = await startCheckout(req, res);
+    } finally {
+      // No new checkout was stored: the old one may be replaced again later.
+      // Once replaced, the old record stays retired (its browser now holds
+      // the new cookie).
+      if (open !== undefined && !replaced) open.replacing = false;
+    }
+  });
 
+  /** Make a new checkout and set its cookie. True when one was stored. */
+  async function startCheckout(req: Request, res: Response): Promise<boolean> {
     if (!hasRoomForCheckout()) {
       res.status(503).json({ error: MESSAGES.tooManyCheckouts });
-      return;
+      return false;
     }
 
     // Stand-in for YOUR order id. In a real app, create the order first and use its id.
@@ -249,11 +320,13 @@ export function createApp({
       // session.id (vp_cs_*) is the only field the browser needs. It is
       // safe to expose. Do not forward the whole session object.
       res.status(201).json({ session_id: session.id });
+      return true;
     } catch (err) {
       logUpstreamError("create-session", err);
       res.status(statusFor(err)).json({ error: MESSAGES.sessionNotCreated });
+      return false;
     }
-  });
+  }
 
   /**
    * Charge a tokenized card server-side. Called ONLY on the tokenize-only
@@ -356,12 +429,9 @@ export function createApp({
         outcome: outcomeForIntent(intent.status),
       });
     } catch (err) {
-      // An answered refusal (4xx that is not "reconcile") moved no money.
-      // Anything else ("reconcile", a 5xx, a network failure) may have, and
-      // left no intent id to read: lock the checkout until a person or the
-      // webhook says.
-      const answered =
-        err instanceof VonPayError && err.status < 500 && err.nextAction !== "reconcile";
+      // Anything but an answered refusal may have moved money and left no
+      // intent id to read: lock the checkout until a person or the webhook says.
+      const answered = answeredRefusal(err);
       if (!answered) checkout.chargeUnresolved = true;
       logUpstreamError("charge", err);
       res.status(statusFor(err)).json({
@@ -374,6 +444,113 @@ export function createApp({
   });
 
   app.use(express.static(path.join(__dirname, "public")));
+
+  /**
+   * Capture (take) the money of a HELD payment: a session created with
+   * `captureMethod: "manual"`, whose payment the buyer authorized and your shop
+   * collects when it ships. No webhook fires for a hold, and an unused hold
+   * lapses (commonly about 7 days, sooner for some cards), so the shop must
+   * capture it.
+   *
+   * ⛔ Your shop's order system calls this, never the buyer's browser: the
+   * request must carry `Authorization: Bearer <shopToken>` (VON_PAY_SHOP_TOKEN),
+   * and the route is off without one. A buyer who could call it could take
+   * their own hold early, before your review or stock check.
+   *
+   * ⛔ The payment to capture never comes from the request. The server reads
+   * the session with the secret key and captures only the payment that session
+   * names, only while the session says the money is `held`.
+   *
+   * Body: `{ "session_id": "vp_cs_..." }`, the session your order recorded.
+   * ⚠ Keep the token out of browsers and logs, and rate-limit this route.
+   */
+  const capturing = new Set<string>();
+  /** Capture attempts per session: a new key only after an answered refusal. */
+  const captureAttempts = new Map<string, number>();
+  // A short token can be guessed online, so one under 32 characters keeps the
+  // route off (generate one with `openssl rand -hex 32`).
+  const shopTokenOk = typeof shopToken === "string" && shopToken.trim().length >= 32;
+  if (shopToken && !shopTokenOk) {
+    console.error("[checkout-embedded] VON_PAY_SHOP_TOKEN is shorter than 32 characters: POST /api/capture stays off.");
+  }
+  const shopTokenDigest = shopTokenOk ? createHash("sha256").update(shopToken).digest() : undefined;
+
+  app.post("/api/capture", async (req: Request, res: Response) => {
+    if (shopTokenDigest === undefined) {
+      res.status(404).json({ error: "Capture is off. Set VON_PAY_SHOP_TOKEN to turn it on." });
+      return;
+    }
+    const header = req.headers.authorization ?? "";
+    const given = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+    if (!timingSafeEqual(createHash("sha256").update(given).digest(), shopTokenDigest)) {
+      res.status(401).json({ error: "Not authorized." });
+      return;
+    }
+    const sessionId: unknown = req.body?.session_id;
+    if (typeof sessionId !== "string" || !/^vp_cs_(test|live)_[A-Za-z0-9_-]+$/.test(sessionId)) {
+      res.status(400).json({ error: "A vp_cs_* session_id is required." });
+      return;
+    }
+    if (capturing.has(sessionId)) {
+      res.status(409).json({ error: "A capture for this session is in progress.", code: "capture_in_progress" });
+      return;
+    }
+    capturing.add(sessionId);
+    try {
+      let session;
+      try {
+        session = await client.sessions.get(sessionId);
+      } catch (err) {
+        logUpstreamError("session read before capture", err);
+        res.status(statusFor(err)).json({ error: MESSAGES.sessionUnread, outcome_unknown: false });
+        return;
+      }
+      if (session.paymentStatus !== "held") {
+        // Paid, unpaid or cancelled: nothing to capture. Decide from the status,
+        // never from a payment id being present.
+        res.status(409).json({ error: "Nothing is held on this session.", code: "nothing_held", payment_status: session.paymentStatus ?? null });
+        return;
+      }
+      const intentId = session.paymentIntentId;
+      if (typeof intentId !== "string" || intentId.length === 0) {
+        // Not recorded yet (read again in a moment), or more than one payment on
+        // the session: check them by hand rather than capturing either.
+        res.status(409).json({ error: "The held payment is not identified yet. Check the payments before capturing.", code: "hold_not_identified" });
+        return;
+      }
+      const attempt = captureAttempts.get(sessionId) ?? 1;
+      try {
+        const intent = await client.paymentIntents.capture(intentId, {}, {
+          // The same key on a repeat of this attempt, so a lost answer can never
+          // capture twice. A new key only after the API answered a refusal (the
+          // old key would replay that refusal while the hold still stands).
+          idempotencyKey: `checkout-embedded:${intentId}:capture:${attempt}`,
+        });
+        for (const c of checkouts.values()) {
+          if (c.sessionId === sessionId) {
+            c.intentId = intentId;
+            c.lastChargeFailed = false;
+          }
+        }
+        res.status(200).json({ intent_id: intent.id, status: intent.status, outcome: outcomeForIntent(intent.status) });
+      } catch (err) {
+        logUpstreamError("capture", err);
+        const answered = answeredRefusal(err);
+        // ⛔ A new key is safe only because an answered refusal moved no money.
+        // Keep answeredRefusal strict: if it ever counted an ambiguous answer as
+        // a refusal, the next attempt's new key could capture a second time.
+        if (answered) captureAttempts.set(sessionId, attempt + 1);
+        res.status(statusFor(err)).json({
+          error: answered ? MESSAGES.captureRefused : MESSAGES.captureUnknown,
+          // Unknown: read the payment back before trying again. A repeat uses the
+          // same key, so it returns the first capture's answer.
+          outcome_unknown: !answered,
+        });
+      }
+    } finally {
+      capturing.delete(sessionId);
+    }
+  });
 
   return app;
 }
@@ -390,7 +567,31 @@ const MESSAGES = {
   previousChargeUnread: "Could not check this checkout's earlier payment. Nothing new was charged. Please try again.",
   chargeRefused: "The payment was not accepted, and the card was not charged. Try again or use another card.",
   chargeUnknown: "We could not confirm whether the card was charged. Please do not pay again.",
+  sessionUnread: "Could not read this checkout's session. Nothing was captured. Please try again.",
+  captureRefused: "The capture was not accepted. Nothing was taken.",
+  captureUnknown: "We could not confirm whether the capture went through. Read the payment before trying again.",
 } as const;
+
+/**
+ * An answered refusal moved no money: a 4xx that is not "reconcile", and not
+ * 408 (timeout), 409 (conflict) or 499 (closed connection). A 409 says another
+ * attempt exists on this payment: one with the same key still running
+ * (charge_already_in_flight), or a payment this checkout already placed. The
+ * earlier attempt may have charged the card, so a new card (a new token, a new
+ * key) could charge the buyer twice. Anything else (a 409, "reconcile", a 5xx,
+ * a network failure) may have moved money.
+ */
+function answeredRefusal(err: unknown): boolean {
+  return (
+    err instanceof VonPayError &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 408 &&
+    err.status !== 409 &&
+    err.status !== 499 &&
+    err.nextAction !== "reconcile"
+  );
+}
 
 function statusFor(err: unknown): number {
   if (err instanceof VonPayError && typeof err.status === "number") {

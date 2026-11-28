@@ -271,8 +271,11 @@ function browserView(intent: PaymentIntent | PaymentIntentRead) {
 /**
  * An answered refusal moved no money: a 4xx that is not "reconcile", and not
  * 408 (request timeout) or 499 (connection closed), which say nothing about
- * whether the charge ran. Anything else may have moved money: a 5xx, a
- * redirect, a timeout, a dropped connection.
+ * whether the charge ran, or 409 (conflict): another attempt exists on this
+ * payment, such as one with the same key still running
+ * (charge_already_in_flight) or a payment already placed, and it may have
+ * charged the card. Anything else may have moved money: a 5xx, a redirect, a
+ * timeout, a dropped connection, a conflict.
  */
 function answeredRefusal(err: unknown): boolean {
   return (
@@ -280,6 +283,7 @@ function answeredRefusal(err: unknown): boolean {
     err.status >= 400 &&
     err.status < 500 &&
     err.status !== 408 &&
+    err.status !== 409 &&
     err.status !== 499 &&
     err.nextAction !== "reconcile"
   );

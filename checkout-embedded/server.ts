@@ -137,6 +137,9 @@ createApp({
   apiBase: API_BASE,
   trustProxy: TRUST_PROXY,
   contentSecurityPolicy,
+  // Turns on POST /api/capture for manual-capture holds; your order system
+  // sends it as a bearer token. Unset: the route is off.
+  shopToken: process.env.VON_PAY_SHOP_TOKEN || undefined,
 }).listen(PORT, () => {
   console.log(`Embedded checkout sample running at http://localhost:${PORT}`);
 });
