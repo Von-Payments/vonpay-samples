@@ -11,10 +11,11 @@
  *   5. `vora.elements.create()` → `elements.create("card", { style })` +
  *      `card.mount(...)` — renders the card iframe. The card emits "ready" /
  *      "change" events.
- *   6. On submit, `elements.submit()` resolves to a three-way result:
+ *   6. On submit, `elements.submit()` resolves to one of three main outcomes:
  *        - { error }   → nothing was charged; show the error, let them retry.
  *        - { token }   → tokenize-only flow; charge the token server-side.
- *                        Only when the result has NO `chargeStatus`.
+ *                        Only when the result has no `chargeStatus`, no
+ *                        `charged` answer and is not `recovered`.
  *        - { charged } → charge-and-save flow; the embed already charged.
  *                        Do NOT charge again — that would double-charge.
  *      A result WITH a `chargeStatus` means the embed already charged, held
@@ -23,7 +24,9 @@
  *      3-D Secure check (`requires_action`), authorized and held
  *      (`succeeded` + `charged: false`; your server captures it), or still
  *      settling / not confirmed (wait for the webhook).
- *      After any payment is placed, Pay stays off for this checkout.
+ *      After any payment is placed, Pay stays off on this page. (Only the
+ *      page: a reload starts it again, so a real shop keeps its own order
+ *      state and relies on the server-side guards.)
  *
  * The client result is a UX signal only. Confirm settlement server-side
  * via the Von Payments webhook before fulfilling the order.
@@ -112,30 +115,43 @@ async function main() {
     return;
   }
 
-  // Once a payment is placed (charged, held, waiting on the bank, or of
-  // unknown outcome), Pay stays off for this checkout. `locked` makes the card's
-  // "ready" / "change" events unable to turn it back on: a buyer who edits the
-  // still-mounted card after a terminal result must not get a second submit.
-  // Only resetButton() (a result where nothing was charged) clears it.
-  let locked = false;
+  // Two latches keep Pay from coming back when it must not:
+  // - `busy` while a submit is in flight: a card "change" or "ready" event
+  //   must not re-enable Pay and start a second submit meanwhile.
+  // - `placed` once a payment is placed (charged, held, waiting on the bank,
+  //   or of unknown outcome). It is never cleared on this page, so no later
+  //   result or card edit can turn Pay back on.
+  // resetButton() (a result where nothing was charged) re-enables Pay only
+  // when nothing was placed.
+  let busy = false;
+  let placed = false;
   function lockPay(text) {
-    locked = true;
+    placed = true;
     payButton.disabled = true;
     payButton.textContent = text;
   }
 
   // Enable Pay once the field is ready; gate it on validity as they type.
   card.on("ready", () => {
-    if (!locked) payButton.disabled = false;
+    if (!busy && !placed) payButton.disabled = false;
   });
   card.on("change", (event) => {
-    if (!locked) payButton.disabled = !event.complete;
+    if (!busy && !placed) payButton.disabled = !event.complete;
   });
 
-  // 6. Submit → branch the three-way result.
+  // 6. Submit → branch the result.
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (locked) return;
+    if (busy || placed) return;
+    busy = true;
+    try {
+      await pay();
+    } finally {
+      busy = false;
+    }
+  });
+
+  async function pay() {
     payButton.disabled = true;
     payButton.textContent = "Processing…";
     clearStatus();
@@ -144,10 +160,11 @@ async function main() {
     try {
       result = await elements.submit();
     } catch (err) {
-      // The SDK normally returns errors as result.error; this guards the
-      // rare path where it throws instead.
-      showStatus("error", `Payment failed: ${escapeHtml(readError(err))}`);
-      resetButton();
+      // The SDK normally returns errors as result.error. A throw can come
+      // after the payment was sent (a lost connection), so treat it as an
+      // unknown outcome: never offer Pay again on this page.
+      console.error("elements.submit() threw:", readError(err));
+      showUnknownOutcome();
       return;
     }
 
@@ -205,7 +222,8 @@ async function main() {
       // is the signal. Before capturing, read the payment intent with your
       // secret key and check its metadata.session_id is this checkout's
       // session (the id came through the buyer's browser). Capture promptly:
-      // a hold lapses after about 7 days. Any token here was used in the hold.
+      // a hold commonly lapses after about 7 days, sooner for some cards, with
+      // no notice. Any token here was used in the hold.
       showStatus(
         "success",
         `Payment authorized${result.last4 ? ` on ${escapeHtml(brandLine(result))}` : ""} and held${result.paymentIntentId ? ` (payment intent <code>${escapeHtml(result.paymentIntentId)}</code>)` : ""}. Nothing is taken until the shop captures it.`,
@@ -282,12 +300,13 @@ async function main() {
     // sessions never produce) is surfaced, and Pay stays off: an unknown
     // shape could be a payment.
     showStatus("error", "Unexpected result from submit(). Check the payment in your dashboard before trying again. See the console.");
-    console.error("elements.submit() returned an unrecognized shape:", result);
+    // Log the shape only: the result can carry a token or a payment id.
+    console.error("elements.submit() returned an unrecognized shape, keys:", Object.keys(result ?? {}));
     lockPay("Check the dashboard");
-  });
+  }
 
   function resetButton() {
-    locked = false;
+    if (placed) return;
     payButton.disabled = false;
     payButton.textContent = `Pay ${formatAmount(config.amount, config.currency)}`;
   }

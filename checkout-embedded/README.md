@@ -69,8 +69,10 @@ The handshake:
    - anything else (`pending`, or no `charged` answer): the outcome comes on
      the webhook. Do not charge again.
 
-   Once a payment is placed, Pay stays off for that checkout, even if the
-   buyer edits the card.
+   Once a payment is placed, Pay stays off on that page, even if the buyer
+   edits the card, and it stays off while a submit is in flight. That is the
+   page only: a reload starts the page again, so a real shop keeps its own
+   order state and relies on the server-side guards below.
 
 > **Why the result is branched.** On a charge-and-save session the embed
 > charges the card *during submit*. If you also called `POST /api/charge`
