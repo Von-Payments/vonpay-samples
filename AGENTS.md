@@ -96,8 +96,8 @@ Rules of thumb:
 
    `payment_intent.authorized` fires only for a `captureMethod: "manual"`
    payment: the money is held, not taken. Do not fulfil on it; capture or void.
-   It is not currently selectable when creating a webhook subscription (an
-   endpoint that subscribed while it was offered still receives it).
+   Select it by name when you create or edit a webhook subscription; without
+   it, do not count on any webhook for a hold.
 
    These are **opt-in**. An endpoint receives each one only when it lists it
    by name (a `"*"` subscription does not count), and none is added to an

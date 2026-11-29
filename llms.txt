@@ -67,9 +67,9 @@ assuming. "Current" above is a point-in-time reading.
    subscription.renewed, subscription.payment_failed, subscription.cancelled,
    subscription.updated, charge.duplicate_refunded (from 4.13.0; opt-in).
    payment_intent.authorized fires only for a captureMethod "manual" payment:
-   the money is held, not taken. Do not fulfil on it; capture or void. It is
-   not currently selectable when creating a webhook subscription (an endpoint
-   that subscribed while it was offered still receives it).
+   the money is held, not taken. Do not fulfil on it; capture or void. Select
+   it by name when you create or edit a webhook subscription; without it, do
+   not count on any webhook for a hold.
    Opt-in (an endpoint gets each only when it lists it by name; "*" does not
    count; never added to an existing endpoint):
    payment_intent.held_for_review (do NOT fulfil on it; while held, retrieve()
