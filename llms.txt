@@ -67,9 +67,9 @@ assuming. "Current" above is a point-in-time reading.
    subscription.renewed, subscription.payment_failed, subscription.cancelled,
    subscription.updated, charge.duplicate_refunded (from 4.13.0; opt-in).
    payment_intent.authorized fires only for a captureMethod "manual" payment:
-   the money is held, not taken. Do not fulfil on it; capture or void. It is
-   not currently selectable when creating a webhook subscription (an endpoint
-   that subscribed while it was offered still receives it).
+   the money is held, not taken. Do not fulfil on it; capture or void. Select
+   it by name when you create or edit a webhook subscription; without it, do
+   not count on any webhook for a hold.
    Opt-in (an endpoint gets each only when it lists it by name; "*" does not
    count; never added to an existing endpoint):
    payment_intent.held_for_review (do NOT fulfil on it; while held, retrieve()
@@ -168,8 +168,11 @@ assuming. "Current" above is a point-in-time reading.
    session names (sessions.get(sessionId).paymentIntentId while paymentStatus
    is "held"), never with an id that came through the browser, and only from
    your shop's own system (checkout-embedded's POST /api/capture is off unless
-   VON_PAY_SHOP_TOKEN is set, and takes it only as a bearer token). Only a token with none of those
-   three fields is a plain token that you charge server-side (section 3).
+   VON_PAY_SHOP_TOKEN, 32 or more characters, is set, and takes it only as a
+   bearer token). paymentIntentId is null when more than one payment is
+   recorded on the session: check them by hand rather than capture either.
+   Only a token with none of those three fields is a plain token that you
+   charge server-side (section 3).
    checkout-embedded handles every branch and keeps Pay off once a payment
    is placed.
 

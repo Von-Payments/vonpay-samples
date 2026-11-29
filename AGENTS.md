@@ -96,8 +96,8 @@ Rules of thumb:
 
    `payment_intent.authorized` fires only for a `captureMethod: "manual"`
    payment: the money is held, not taken. Do not fulfil on it; capture or void.
-   It is not currently selectable when creating a webhook subscription (an
-   endpoint that subscribed while it was offered still receives it).
+   Select it by name when you create or edit a webhook subscription; without
+   it, do not count on any webhook for a hold.
 
    These are **opt-in**. An endpoint receives each one only when it lists it
    by name (a `"*"` subscription does not count), and none is added to an
@@ -234,7 +234,10 @@ Rules of thumb:
    names (`sessions.get(sessionId).paymentIntentId` while `paymentStatus` is
    `"held"`), never with an id that came through the browser, and only from
    your shop's own system (`checkout-embedded`'s `POST /api/capture` is off
-   unless `VON_PAY_SHOP_TOKEN` is set, and takes it only as a bearer token).
+   unless `VON_PAY_SHOP_TOKEN`, 32 or more characters, is set, and takes it
+   only as a bearer token). `paymentIntentId` is `null` when more than one
+   payment is recorded on the session: check them by hand rather than capture
+   either.
    Only a `token` with none of those three
    fields is a plain token that you charge server-side (guardrail 3).
    `checkout-embedded` handles every branch and keeps Pay off once a payment
@@ -360,9 +363,10 @@ reintroduce them.
   decimals and KWD has 3. Use the SDK's `minorUnitDigits`.
 - Pass an `idempotencyKey` on every create-style call (Node: the `RequestOptions`
   second argument; Python: the `idempotency_key=` keyword) so retries are safe.
-  Never derive it from an attempt counter - that turns a retry into a second
-  charge. The announced cut-off (28 October 2026) has passed: the API may refuse
-  a payment-intent create without one (`400 idempotency_key_required`, nothing
+  A repeat of an attempt keeps its key: a new key per retry turns a retry
+  into a second charge (a new key only after an answered refusal, below).
+  The announced cut-off (28 October 2026) has passed: the API may refuse a
+  payment-intent create without one (`400 idempotency_key_required`, nothing
   is charged), and some payment connections already do.
 - A failed charge moved no money ONLY when the API answered a 4xx other than
   `408`, `409` or `499`, and `nextAction` is not `"reconcile"`. A `409` (for

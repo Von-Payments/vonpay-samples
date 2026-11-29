@@ -508,7 +508,8 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
 // request is read and the payment's status comes from the API, on your key.
 //
 // A payment the API reports as held is captured here too, because the
-// payment_intent.authorized webhook may not reach you (see the README). Both paths
+// payment_intent.authorized webhook may not reach you (for example, when your
+// subscription did not select it; see the README). Both paths
 // use the order's {order}:capture key, so together they make one capture, and
 // reloading this page makes none.
 //
