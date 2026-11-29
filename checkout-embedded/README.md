@@ -68,8 +68,9 @@ The handshake:
      integration sends the buyer to `result.redirectUrl` and confirms the
      outcome on the `charge.*` webhook when they return.
    - `succeeded` with `charged: false`: authorized and held (manual capture).
-     Your server captures it with `paymentIntentId`. No webhook fires for a
-     hold.
+     Your server captures it with `paymentIntentId`. Do not count on a
+     webhook for a hold: a `payment_intent.authorized` webhook, where your
+     endpoint subscribes to it, only says the hold was placed.
    - anything else (`pending`, or no `charged` answer): the outcome comes on
      the webhook. Do not charge again.
 
@@ -127,8 +128,10 @@ checkout. To try another payment in this demo, clear the `embedded_checkout`
 cookie or restart the server.
 
 **Holds (manual capture).** On a session created with
-`captureMethod: "manual"`, the buyer's payment is authorized and held, and no
-webhook fires for a hold. Your shop takes the money with `POST /api/capture`
+`captureMethod: "manual"`, the buyer's payment is authorized and held. Do not
+count on a webhook for a hold (a `payment_intent.authorized` webhook, where your
+endpoint subscribes to it, only says the hold was placed). Your shop takes the
+money with `POST /api/capture`
 when it ships. The route is **off** unless you set `VON_PAY_SHOP_TOKEN` (at
 least 32 characters, for example `openssl rand -hex 32`), and
 then it answers only a caller that sends `Authorization: Bearer <token>`: your

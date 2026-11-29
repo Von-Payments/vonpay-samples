@@ -448,9 +448,11 @@ export function createApp({
   /**
    * Capture (take) the money of a HELD payment: a session created with
    * `captureMethod: "manual"`, whose payment the buyer authorized and your shop
-   * collects when it ships. No webhook fires for a hold, and an unused hold
-   * lapses (commonly about 7 days, sooner for some cards), so the shop must
-   * capture it.
+   * collects when it ships. Do not count on a webhook for a hold: capture from
+   * your shop's system (a `payment_intent.authorized` webhook, where your
+   * endpoint subscribes to it, only tells you the hold was placed). An unused
+   * hold lapses (commonly about 7 days, sooner for some cards), so the shop
+   * must capture it.
    *
    * ⛔ Your shop's order system calls this, never the buyer's browser: the
    * request must carry `Authorization: Bearer <shopToken>` (VON_PAY_SHOP_TOKEN),
