@@ -235,11 +235,11 @@ app.use(express.json());
 // Events:  charge.succeeded, charge.failed, charge.refunded, refund.failed, and
 //          (opt-in, select each by name) subscription.created, .renewed,
 //          .payment_failed, .cancelled and .updated.
-//          ⚠️ NOT session.succeeded — the server emits `session.*` internally,
-//          but those keys are absent from the merchant subscription catalog,
-//          which accepts an unknown key, stores nothing and returns success.
-//          An endpoint subscribed to one receives nothing, forever, with no
-//          error at any layer. (`refund.created` never existed at all.)
+//          ⚠️ NOT session.succeeded — it can be subscribed, but it is sent only
+//          for a payment on the checkout page Von Payments hosts, and
+//          charge.succeeded is sent for that payment too. Fulfil from one
+//          family only, and charge.* covers every payment path.
+//          (`refund.created` never existed at all.)
 //
 // `vonpay.webhooks.constructEvent` does the whole verify-and-parse step in one
 // call: it parses the header, recomputes HMAC-SHA256 over `${t}.${rawBody}`,

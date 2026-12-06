@@ -117,12 +117,10 @@ export async function POST(req: NextRequest) {
   // Every field on `event.data` is nullable — the processor does not always
   // report one. Coerce to `undefined` rather than storing a literal null.
   //
-  // ⚠️ These are `charge.*`, not `session.*`. The server emits `session.*`
-  // internally, but those keys are absent from the merchant subscription
-  // catalog — which accepts an unknown event key, stores nothing and returns
-  // success. An endpoint subscribed to `session.succeeded` receives nothing,
-  // forever, with no error raised at any layer, and every paid link would sit
-  // at `pending` for good. `charge.*` is the subscribable family.
+  // ⚠️ These are `charge.*`, not `session.*`. `session.*` can be subscribed,
+  // but it is sent only for a payment on the checkout page Von Payments hosts,
+  // and `charge.*` is sent for that payment too. `charge.*` covers every
+  // payment path, so a link's status follows `charge.*` only.
   if (event.type === "charge.succeeded" && event.data.late_payment_auto_refunded === true) {
     // ⛔ A LATE payment that Von Payments already refunded in full: it arrived
     // after this checkout was closed as not paid, and the buyer got the money

@@ -250,13 +250,11 @@ export async function POST(req: NextRequest) {
   // boundary as the API key itself.
   console.log(`[${tenant.name}] webhook received: ${event.type}`);
 
-  // ⚠️ These are `charge.*`, not `session.*`. The server emits `session.*`
-  // internally, but those keys are absent from the merchant subscription
-  // catalog — which accepts an unknown event key, stores nothing and returns
-  // success. An endpoint subscribed to `session.succeeded` receives nothing,
-  // forever, with no error raised at any layer. For a PLATFORM that is the
-  // worst version of this bug: no tenant's order would ever be fulfilled, and
-  // nothing anywhere would report a fault.
+  // ⚠️ These are `charge.*`, not `session.*`. `session.*` can be subscribed,
+  // but it is sent only for a payment on the checkout page Von Payments hosts,
+  // and `charge.*` is sent for that payment too. A tenant's payment can come
+  // through any path, so fulfil from `charge.*` only: it covers every path,
+  // and handling both families would fulfil a hosted-page order twice.
   switch (event.type) {
     case "charge.succeeded": {
       // Buyer actually paid. Find the order on YOUR side, for THIS tenant only.
