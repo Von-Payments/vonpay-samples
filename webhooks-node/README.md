@@ -60,7 +60,7 @@ To receive **real** deliveries from a sandbox checkout, the endpoint needs a pub
 
 Register the public URL in the dashboard at [app.vonpay.com/dashboard/developers/webhooks](https://app.vonpay.com/dashboard/developers/webhooks), choose the events you want, then complete a sandbox checkout to fire `charge.succeeded`.
 
-> ⚠️ **Do not subscribe to `session.succeeded`.** The server emits `session.*` events internally, but they are not in the merchant subscription catalog. The subscription API accepts an unknown event key, stores nothing and returns success - so an endpoint subscribed to `session.succeeded` receives nothing, forever, with no error raised at any layer. Fulfil from `charge.succeeded`.
+> ⚠️ **Fulfil from `charge.succeeded`, not `session.succeeded`.** `session.succeeded` can be subscribed, but it is sent only for a payment on the checkout page Von Payments hosts, and `charge.succeeded` is sent for that payment too. Handle one family only, or a hosted-page order is fulfilled twice; `charge.*` covers every payment path.
 
 See the [test-in-sandbox guide](https://docs.vonpay.com/guides/test-in-sandbox) for the full sandbox flow.
 

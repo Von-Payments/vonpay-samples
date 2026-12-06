@@ -107,11 +107,11 @@ export async function POST(req: NextRequest) {
   // are deep-link tokens — keep them out of general application logs and only
   // surface in systems with the same trust boundary as the API key itself.
   //
-  // ⚠️ Do NOT subscribe to `session.succeeded`. The server emits it internally,
-  // but it is absent from the merchant subscription catalog — which accepts an
-  // unknown event key, stores nothing and returns success. An endpoint
-  // subscribed to it receives nothing, forever, and no error is raised at any
-  // layer. `charge.*` is the subscribable family.
+  // ⚠️ Fulfil from `charge.*`, not `session.succeeded`. `session.succeeded` can
+  // be subscribed, but it is sent only for a payment on the checkout page Von
+  // Payments hosts, and `charge.succeeded` is sent for that payment too: handle
+  // one family only, or the order is fulfilled twice. `charge.*` covers every
+  // payment path.
   try {
     switch (event.type) {
       case "charge.succeeded": {
