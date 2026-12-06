@@ -161,12 +161,11 @@ Rules of thumb:
    (the order's payment is only `related_payment_intent_id`); never key it on
    `session_id`. No `charge.refunded` is sent for such a refund.
 
-   ⚠️ **Do not subscribe an endpoint to `session.succeeded` / `session.failed`.**
-   They are typed and emitted internally, but they are not in the merchant
-   subscription catalog - which accepts an unknown key, stores nothing and
-   returns success. An endpoint subscribed to one receives nothing, forever,
-   with no error at any layer. `charge.*` is the subscribable family for
-   hosted-checkout fulfilment.
+   ⚠️ **Fulfil from `charge.*`, not `session.succeeded` / `session.failed`.**
+   The session events can be subscribed, but they are sent only for a payment
+   on the checkout page Von Payments hosts, and `charge.succeeded` /
+   `charge.failed` are sent for that payment too. Handle one family only, or a
+   hosted-page order is fulfilled twice; `charge.*` covers every payment path.
 
 2. **Embedded card fields load `vora.js` from the CDN `<script>`.** Load a
    fixed version with its integrity hash, as `checkout-embedded` and
