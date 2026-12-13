@@ -374,6 +374,15 @@ reintroduce them.
   dropped connection as "may have charged": never retry with a new card or a
   new idempotency key. Hold the order until the payment is read back or the
   webhook says. `checkout-embedded` and `funnel-one-click-node` do this.
+- Send `sessionId` on `paymentIntents.create` only for the purchase that
+  checkout session was created for: it arms the double-charge guard. Omit it
+  on a later, separate purchase (an upsell, a renewal). Once the buyer has
+  paid that session in the browser, a charge naming it is refused `409`
+  (`session_already_completed`, or `session_payment_in_progress` while the
+  session's own payment is still running), and the guard answers `503
+  service_unavailable` when it cannot read the session. The request itself
+  charged nothing, but the session's own payment may have: never treat it as
+  a decline; read the session. A 503 is retried with the same key.
 - Keep the staff sign-in. In `checkout-paybylink-nextjs` and
   `platform-integrator-nextjs`, `proxy.ts` puts every page and route behind
   HTTP Basic auth with `ADMIN_TOKEN`, except the buyer's return page,

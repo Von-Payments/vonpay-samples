@@ -261,6 +261,15 @@ assuming. "Current" above is a point-in-time reading.
    never retry with a new card or a new idempotency key. Hold the order until
    the payment is read back or the webhook says. checkout-embedded and
    funnel-one-click-node do this.
+   Send sessionId on paymentIntents.create only for the purchase that checkout
+   session was created for (it arms the double-charge guard); omit it on a
+   later, separate purchase such as an upsell or a renewal. Once the buyer has
+   paid that session in the browser, a charge naming it is refused 409
+   (session_already_completed, or session_payment_in_progress while the
+   session's own payment runs); 503 service_unavailable means the session
+   could not be read. The request charged nothing, but the session's own
+   payment may have: never treat it as a decline; read the session. Retry a
+   503 with the same key.
 
 ## Type coverage on the 4.x SDK
 
