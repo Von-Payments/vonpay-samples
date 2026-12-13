@@ -112,7 +112,7 @@ assuming. "Current" above is a point-in-time reading.
    events can be subscribed, but they are sent only for a payment on the
    checkout page Von Payments hosts, and charge.succeeded / charge.failed are
    sent for that payment too. Handle one family only, or a hosted-page order is
-   fulfilled twice; charge.* covers every payment path.
+   fulfilled twice; charge.* covers every paid payment path.
 
 2. Embedded card fields use the CDN <script>, not a processor SDK.
    Load a fixed version with its integrity hash, as checkout-embedded and
@@ -261,14 +261,18 @@ assuming. "Current" above is a point-in-time reading.
    never retry with a new card or a new idempotency key. Hold the order until
    the payment is read back or the webhook says. checkout-embedded and
    funnel-one-click-node do this.
+
    Send sessionId on paymentIntents.create only for the purchase that checkout
    session was created for (it arms the double-charge guard); omit it on a
-   later, separate purchase such as an upsell or a renewal. Once the buyer has
-   paid that session in the browser, a charge naming it is refused 409
-   (session_already_completed, or session_payment_in_progress while the
-   session's own payment runs); 503 service_unavailable means the session
-   could not be read. The request charged nothing, but the session's own
-   payment may have: never treat it as a decline; read the session. Retry a
+   later, separate purchase such as an upsell or a renewal. Older 4.x type
+   comments call it "safe to always send"; that is wrong for a session the
+   buyer pays in the browser. Once that session's own payment has started, or
+   the session has ended, a charge naming it is refused 409
+   (session_already_completed, or session_payment_in_progress while that
+   payment runs); 503 service_unavailable means the session could not be
+   read. The request charged nothing, but the session's own payment may have:
+   never treat it as a decline, and never create another payment intent for
+   this purchase. Wait for the charge.* webhook or read the session. Retry a
    503 with the same key.
 
 ## Type coverage on the 4.x SDK
