@@ -35,6 +35,17 @@ only have access to this repo, open an issue.
 - No repo-root toolchain: there is no root `package.json`, so the gates above
   run per sample folder.
 - Renovate is disabled here (`renovate.json`): bumps land upstream.
+- Gate declarations (machine-read; exact workflow names, `;`-separated, or
+  `none — <reason>`). This repo deploys nothing and has no scheduled
+  workflow. Its checks are the merge checks above: `CI` (skipped on
+  docs-only changes) and `Leak check (public-safe)` (every pull request).
+  Branch protection on `main` requires only the `leak-check` job. The sandbox run,
+  the sample drift check and the full-glossary leak scan run on a schedule in
+  the SDK repository and gate there.
+
+RELEASE_GATE_WORKFLOWS: none — nothing deploys from this repo; its gate is the merge checks (CI runs, Leak check is required)
+
+NIGHTLY_GATE_WORKFLOWS: none — no scheduled workflow here; the sandbox run, sample drift and deep leak scan run on a schedule in the SDK repository
 
 ## Database projects
 

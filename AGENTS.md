@@ -161,12 +161,11 @@ Rules of thumb:
    (the order's payment is only `related_payment_intent_id`); never key it on
    `session_id`. No `charge.refunded` is sent for such a refund.
 
-   ⚠️ **Do not subscribe an endpoint to `session.succeeded` / `session.failed`.**
-   They are typed and emitted internally, but they are not in the merchant
-   subscription catalog - which accepts an unknown key, stores nothing and
-   returns success. An endpoint subscribed to one receives nothing, forever,
-   with no error at any layer. `charge.*` is the subscribable family for
-   hosted-checkout fulfilment.
+   ⚠️ **Fulfil from `charge.*`, not `session.succeeded` / `session.failed`.**
+   The session events can be subscribed, but they are sent only for a payment
+   on the checkout page Von Payments hosts, and `charge.succeeded` /
+   `charge.failed` are sent for that payment too. Handle one family only, or a
+   hosted-page order is fulfilled twice; `charge.*` covers every paid payment path.
 
 2. **Embedded card fields load `vora.js` from the CDN `<script>`.** Load a
    fixed version with its integrity hash, as `checkout-embedded` and
@@ -375,6 +374,18 @@ reintroduce them.
   dropped connection as "may have charged": never retry with a new card or a
   new idempotency key. Hold the order until the payment is read back or the
   webhook says. `checkout-embedded` and `funnel-one-click-node` do this.
+- Send `sessionId` on `paymentIntents.create` only for the purchase that
+  checkout session was created for: it arms the double-charge guard. Omit it
+  on a later, separate purchase (an upsell, a renewal). Older 4.x type
+  comments call it "safe to always send"; that is wrong for a session the
+  buyer pays in the browser. Once that session's own payment has started, or
+  the session has ended, a charge naming it is refused `409`
+  (`session_already_completed`, or `session_payment_in_progress` while that
+  payment is still running), and the guard answers `503 service_unavailable`
+  when it cannot read the session. The request charged nothing, but the
+  session's own payment may have: never treat it as a decline, and never
+  create another payment intent for this purchase. Wait for the `charge.*`
+  webhook or read the session. A 503 is retried with the same key.
 - Keep the staff sign-in. In `checkout-paybylink-nextjs` and
   `platform-integrator-nextjs`, `proxy.ts` puts every page and route behind
   HTTP Basic auth with `ADMIN_TOKEN`, except the buyer's return page,

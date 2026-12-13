@@ -78,7 +78,7 @@ export async function POST(req: NextRequest) {
     apiKey: credentials.vpSk,
     // Pin the API version. The platform's adapter contract changes
     // when this changes — leave it explicit, don't track latest.
-    apiVersion: "2026-05-05",
+    apiVersion: "2026-04-14",
     // Shorter than the SDK's defaults (30 s a try, 2 retries): this client only
     // creates sessions. ⛔ Do not shorten a client that captures or voids: a
     // timeout there leaves a result nobody knows.

@@ -92,7 +92,8 @@ records the checkout on the server and sets an httpOnly cookie naming it, so a
 browser can only charge its own checkout. `POST /api/charge` then:
 
 - sends the checkout's `sessionId` with the charge, so the API refuses it if
-  the embed already charged this session at submit;
+  the embed already charged this session at submit (send it only for this
+  session's own purchase, never on a later upsell or renewal);
 - sends one idempotency key per session and token, so a retried request is
   never charged twice;
 - refuses a second charge while one is in flight, after one whose answer was
