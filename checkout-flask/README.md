@@ -65,7 +65,7 @@ Webhooks carry an `x-vonpay-signature` header of the form `t=<unix-seconds>,v1=<
 
 **Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `True` the handler returns 2xx and does nothing else (the field exists from SDK 2.7; this sample's `>=4.7,<5` covers it).
 
-The webhook handler branches on `event.type`. `charge.succeeded` means the buyer actually paid - do **not** fulfill on `charge.failed`. Unknown event types are acked (200) with no action. ⚠️ Do **not** subscribe to `session.succeeded`: the server emits it internally but it is not in the merchant subscription catalog, which silently drops unknown keys and returns success - an endpoint subscribed to it receives nothing, forever.
+The webhook handler branches on `event.type`. `charge.succeeded` means the buyer actually paid - do **not** fulfill on `charge.failed`. Unknown event types are acked (200) with no action. ⚠️ **Fulfil from `charge.succeeded`, not `session.succeeded`.** `session.succeeded` can be subscribed, but it is sent only for a payment on the checkout page Von Payments hosts, and `charge.succeeded` is sent for that payment too. Handle one family only, or a hosted-page order is fulfilled twice; `charge.*` covers every payment path.
 
 ## Security notes
 
