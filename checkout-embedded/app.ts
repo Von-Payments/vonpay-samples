@@ -409,7 +409,9 @@ export function createApp({
           paymentMethod: { id: token },
           // Arms the server's double-charge guard: if this session already
           // charged the buyer when the form was submitted, this charge is
-          // refused instead of billing the card twice. Safe to always send.
+          // refused instead of billing the card twice. Send it only for this
+          // session's own purchase; omit it on a later, separate purchase (an
+          // upsell, a renewal), which it would get refused.
           sessionId: checkout.sessionId,
           metadata: { sample: "checkout-embedded" },
         },
