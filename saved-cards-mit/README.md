@@ -149,7 +149,7 @@ file are unrestricted.
   status: succeeded                         })
 ```
 
-The MIT must anchor on a **succeeded, cardholder-initiated** intent. The sample stops if the anchor charge doesn't reach `succeeded` (decline, 3DS pending) - there's nothing to rebill against until consent has actually been captured.
+The MIT must anchor on a **succeeded, cardholder-initiated** intent. The sample stops if the anchor charge doesn't reach `succeeded` (decline, 3DS pending, still processing) - there's nothing to rebill against until consent has actually been captured.
 
 Server-side, every MIT runs a chain-validity check before dispatch:
 
@@ -186,7 +186,7 @@ If the token isn't vaulted off-session, the MIT charge would be rejected with `p
 - Persist the `vp_pmt_*` token id and the anchor `vpi_*` id against your customer record - you need both for every future renewal.
 - Read `vonpay.capabilities.get()` once at startup and branch on `supportedOperations.mit`. Sandbox returns `false`; a live processor with MIT enabled returns `true`.
 - Use a deterministic, cycle-scoped `idempotencyKey` for every renewal so scheduler retries don't double-bill.
-- Build the dunning loop: a renewal that returns `failed` (or a `VonPayError`) is the trigger for retry / `unscheduled` MITs and your subscription state machine.
+- Build the dunning loop: a renewal that returns `failed`, `voided` or `cancelled` (or a `VonPayError`) is the trigger for retry / `unscheduled` MITs and your subscription state machine. Any other status that is not `succeeded` (`processing` today) has no result yet: record the id and reconcile on the webhook; never charge again, start dunning, or mark the subscription paid or past due.
 
 ## Reference docs
 

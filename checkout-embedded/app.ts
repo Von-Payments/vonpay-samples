@@ -123,6 +123,10 @@ function outcomeForIntent(status: PaymentIntentStatus): Outcome {
     case "cancelled":
       return "failed";
   }
+  // Never fulfil, charge again or retry on a status you do not recognise.
+  // Wait for the webhook. `processing` is the case today: the card processor
+  // is still deciding, so it is not failed.
+  return "pending";
 }
 
 /**

@@ -33,6 +33,10 @@ import {
   type Token,
 } from "@vonpay/checkout-node";
 
+// A renewal in one of these statuses failed or ended: no money was taken.
+// Every other status that is not "succeeded" has no result yet.
+const RENEWAL_FAILED_STATUSES: readonly string[] = ["failed", "voided", "cancelled"];
+
 const SECRET_KEY = process.env["VON_PAY_SECRET_KEY"];
 if (!SECRET_KEY) {
   console.error(
@@ -203,11 +207,12 @@ async function main(): Promise<void> {
   }
 
   // The MIT chain must anchor on a SUCCEEDED cardholder-initiated intent. If
-  // the anchor didn't settle (decline, 3DS pending), there's nothing to rebill
-  // against yet — stop here rather than tagging a broken chain.
+  // the anchor didn't settle (decline, 3DS pending, or still processing at the
+  // card processor), there's nothing to rebill against yet — stop here rather
+  // than tagging a broken chain.
   if (anchor.status !== "succeeded") {
     console.error(
-      "anchor intent did not succeed — cannot anchor an MIT chain on it",
+      "anchor intent did not succeed (declined, waiting on 3DS, or still processing) — cannot anchor an MIT chain on it",
       {
         id: anchor.id,
         status: anchor.status,
@@ -280,13 +285,26 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  if (renewal.status !== "succeeded") {
-    console.error("renewal did not succeed — run your dunning flow", {
+  // Only a failed or ended renewal starts dunning.
+  if (RENEWAL_FAILED_STATUSES.includes(renewal.status)) {
+    console.error("renewal failed — run your dunning flow", {
       id: renewal.id,
       status: renewal.status,
       declineCode: renewal.declineCode,
     });
     process.exit(1);
+  }
+
+  if (renewal.status !== "succeeded") {
+    // Never fulfil, charge again or start dunning on a status you do not
+    // recognise. Wait for the webhook. `processing` is the case today: the
+    // card processor is still deciding, so it is not failed. Record the id and
+    // reconcile on the webhook; do not mark the subscription paid or past due.
+    console.log("renewal result not known yet — wait for the webhook, do not charge again", {
+      id: renewal.id,
+      status: renewal.status,
+    });
+    process.exit(0);
   }
 
   console.log("done", {

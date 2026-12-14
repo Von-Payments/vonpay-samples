@@ -17,7 +17,7 @@ You don't decide whether to challenge - the issuer does. When it wants to, `POST
 | Route | What happens |
 |---|---|
 | `POST /orders` | Start an order on the server (the page at `/` does this for you). Returns `{ orderId }` |
-| `POST /charge` | For an order this server created (`orderId`), from the browser that started it, create a manual-capture intent with a `vp_pmt_*` token. Branch on `status`: `requires_action` → redirect to the 3DS URL · `authorized` → capture immediately · `failed` → surface the decline. A second `POST /charge` on an order that holds or took money answers `409` |
+| `POST /charge` | For an order this server created (`orderId`), from the browser that started it, create a manual-capture intent with a `vp_pmt_*` token. Branch on `status`: `requires_action` → redirect to the 3DS URL · `authorized` → capture immediately · `failed` → surface the decline · anything else (`processing` today) → `202` pending: wait for the webhook. A second `POST /charge` on an order that holds or took money, or whose result is not known yet, answers `409` |
 | `GET /3ds/return` | Where the issuer returns the buyer after the challenge. Reads the payment from the API and captures it if the money is held. Does **not** fulfill |
 | `POST /webhooks` | Verify `x-vonpay-signature`, then act on `payment_intent.succeeded` / `payment_intent.failed` to confirm the post-challenge terminal state |
 
@@ -33,8 +33,9 @@ You don't decide whether to challenge - the issuer does. When it wants to, `POST
 |---|---|
 | `open` | Charges the order |
 | `authorized`, `captured`, `succeeded` | Answers `409 order_already_charged` with the order's status and payment id. The API is not called |
+| Any other status (`processing` today: the card processor is still deciding) | Answers `409 order_already_charged`. The result is not known yet: never fulfil, charge again or retry on it. The webhook moves the order on |
 | `requires_action` | Replays the same redirect to the bank's check, so a double submit still reaches the bank |
-| `failed` | Replays the same decline. To try again, start a new order |
+| `failed`, `voided`, `cancelled` | Replays the same answer. To try again, start a new order |
 
 A real app keeps this status on the order row and changes it with an atomic update, because this in-memory map is per process.
 
