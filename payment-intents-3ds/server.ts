@@ -17,8 +17,9 @@
  *                        requires_action → redirect the buyer to the 3DS URL
  *                        authorized      → no challenge; capture immediately
  *                        failed          → surface the decline
- *                      A second /charge on an order that holds or took money
- *                      answers 409.
+ *                        anything else   → pending: wait for the webhook
+ *                      A second /charge on an order that holds or took money,
+ *                      or whose result is not known yet, answers 409.
  *   GET  /3ds/return   Where the issuer sends the buyer back. Reads the payment
  *                      from the API and captures it if the money is held. It
  *                      never fulfills: that waits for the webhook.
@@ -246,6 +247,26 @@ function orderHoldsMoney(order: Order): boolean {
   return order.status === "authorized" || order.status === "captured" || order.status === "succeeded";
 }
 
+// The statuses this sample acts on. Every other status a payment can have
+// (`processing` today, the card processor still deciding, and any status added
+// later) means the result is not known yet: never fulfil, charge again or
+// retry on it. Wait for the webhook, which moves the order on (moveOrder).
+const KNOWN_ORDER_STATUSES: readonly string[] = [
+  "open",
+  "requires_action",
+  "authorized",
+  "captured",
+  "succeeded",
+  "failed",
+  "voided",
+  "cancelled",
+];
+
+// A payment was made for this order and its result is not known yet.
+function orderAwaitsResult(order: Order): boolean {
+  return !KNOWN_ORDER_STATUSES.includes(order.status);
+}
+
 // Only an order still holding money captures, and never after an unknown capture.
 // A function, not an inline test: the answer can change during an await, because a
 // webhook and a buyer's return run at the same time.
@@ -373,11 +394,12 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
   }
   const orderId = order.id;
 
-  // ⛔ An order that holds or took money answers a conflict, so a repeat cannot
-  // read like a new payment. The idempotency key alone would replay the old
-  // answer in silence. A payment still at the bank's check (requires_action) or
-  // declined is not refused here: its replay is the same redirect or decline.
-  if (orderHoldsMoney(order)) {
+  // ⛔ An order that holds or took money, or whose payment has no result yet,
+  // answers a conflict, so a repeat cannot read like a new payment. The
+  // idempotency key alone would replay the old answer in silence. A payment
+  // still at the bank's check (requires_action) or declined is not refused
+  // here: its replay is the same redirect or decline.
+  if (orderHoldsMoney(order) || orderAwaitsResult(order)) {
     res.status(409).json({
       error: "This order already has a payment. Do not pay again.",
       code: "order_already_charged",
@@ -466,6 +488,20 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    case "succeeded":
+    case "captured": {
+      // Unexpected for a manual-capture create, but money was taken: report it
+      // as captured. A repeat of this order now answers 409.
+      res.json({
+        outcome: "captured",
+        intentId: intent.id,
+        status: intent.status,
+      });
+      return;
+    }
+
+    case "voided":
+    case "cancelled":
     case "failed": {
       // Declined before any challenge.
       //
@@ -491,10 +527,12 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
     }
 
     default: {
-      // succeeded / voided are unexpected for a manual-capture create — surface
-      // them rather than guessing.
-      res.json({
-        outcome: "unexpected_status",
+      // Never fulfil, charge again or retry on a status you do not recognise.
+      // Wait for the webhook. `processing` is the case today: the card
+      // processor is still deciding, so it is not failed. A repeat of this
+      // order answers 409 until the webhook moves it on.
+      res.status(202).json({
+        outcome: "pending",
         intentId: intent.id,
         status: intent.status,
       });
