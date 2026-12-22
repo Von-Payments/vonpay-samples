@@ -18,6 +18,10 @@
 //      (js.vonpay.com/vX.Y.Z/vora.js, outside HTML comments, at most 1000
 //      characters before src), when any sample pins one (same agreement rule).
 //   5. A "checked YYYY-MM-DD" line exists.
+//   6. No sample hides from the checks: a top-level folder that is skipped
+//      by name (below, or a name starting with ".") but holds package.json or
+//      requirements.txt fails the run, `--list` included, so CI never builds
+//      around it.
 //
 // Not covered: "current release" numbers, the freshness of the checked date,
 // and behaviour sentences (review rule docs/facts-must-trace-to-source).
@@ -53,6 +57,18 @@ const samples = readdirSync(ROOT)
   .filter((d) => isRealDir(join(ROOT, d)))
   .filter((d) => existsSync(join(ROOT, d, "package.json")) || existsSync(join(ROOT, d, "requirements.txt")))
   .sort();
+
+// A sample under a skipped name would get no build, no guide check and (for
+// build/dist) used to get no leak scan either: refuse it instead of skipping it.
+const NEVER_SAMPLES = new Set(["node_modules", ".git"]);
+const hidden = readdirSync(ROOT)
+  .filter((d) => (d.startsWith(".") || SKIP_DIRS.has(d)) && !NEVER_SAMPLES.has(d))
+  .filter((d) => isRealDir(join(ROOT, d)))
+  .filter((d) => existsSync(join(ROOT, d, "package.json")) || existsSync(join(ROOT, d, "requirements.txt")));
+if (hidden.length) {
+  console.error(`::error::check-root-docs: these folders hold a sample but are skipped by name; rename them: ${hidden.map(clean).join(", ")}`);
+  process.exit(1);
+}
 
 if (samples.length === 0) {
   console.error("::error::check-root-docs: found no sample folders; run from the repo root");

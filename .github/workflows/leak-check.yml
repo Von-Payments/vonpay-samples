@@ -46,12 +46,13 @@ jobs:
           #                       vp_sk_test_your_secret_key_here do NOT match)
           #   whsec_              real webhook signing secrets (same heuristic)
           PATTERN='VON-[0-9]+|vp_sk_(live|test)_[A-Za-z0-9]{20,}|whsec_[A-Za-z0-9]{20,}'
-          HITS=$(grep -rnE "$PATTERN" . \
-            --exclude-dir=node_modules --exclude-dir=.git \
-            --exclude-dir=.next --exclude-dir=dist --exclude-dir=build \
-            --exclude='package-lock.json' --exclude='pnpm-lock.yaml' --exclude='yarn.lock' \
-            2>/dev/null) && rc=0 || rc=$?
-          # grep: 0 = hits, 1 = none, 2+ = the scan itself failed. A failed
+          # Every file git tracks, and nothing else: no folder-name exclusions
+          # (a tracked `build/` or `dist/` folder at any depth used to be
+          # skipped) and no lockfile exclusions. Untracked files cannot reach
+          # the repo, so they need no scan. A binary file that matches prints
+          # "Binary file <path> matches" and still fails the check.
+          HITS=$(git grep -nE "$PATTERN" -- . 2>/dev/null) && rc=0 || rc=$?
+          # git grep: 0 = hits, 1 = none, 2+ = the scan itself failed. A failed
           # scan must not read as clean. (The `&& ... || rc=$?` keeps the
           # runner's default `bash -e` from stopping on "no hits".)
           if [ "$rc" -gt 1 ]; then

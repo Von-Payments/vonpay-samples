@@ -86,12 +86,12 @@ The samples themselves are written to be agent-paste-friendly: short files, expl
 
 ## SDKs
 
-| SDK | Package | Samples pin | Current release (checked 2026-11-22) | Used in |
+| SDK | Package | Samples pin | Current release (checked 2026-12-22) | Used in |
 |---|---|---|---|---|
-| Node.js | [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) | `^4.13.0` (lockfiles `4.13.0`) | `4.13.0` | nextjs, express, paybylink-nextjs, platform-integrator-nextjs, payment-intents-node, payment-intents-3ds, saved-cards-mit, funnel-one-click-node, checkout-embedded, webhooks-node |
-| Python | [`vonpay-checkout`](https://pypi.org/project/vonpay-checkout/) | `>=4.7,<5` | `4.13.0` | flask, payment-intents-python |
-| CLI | [`@vonpay/checkout-cli`](https://www.npmjs.com/package/@vonpay/checkout-cli) | not pinned | `0.23.0` | install separately for ad-hoc testing or agent-tool use |
-| MCP | [`@vonpay/checkout-mcp`](https://www.npmjs.com/package/@vonpay/checkout-mcp) | `^6.10.0` (lockfile `6.10.0`) | `6.10.0` | agent-mcp; install in an MCP-aware runtime (Claude Desktop, Cursor, etc.) |
+| Node.js | [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) | `^4.13.0` (lockfiles `4.13.0`) | `4.17.0` | nextjs, express, paybylink-nextjs, platform-integrator-nextjs, payment-intents-node, payment-intents-3ds, saved-cards-mit, funnel-one-click-node, checkout-embedded, webhooks-node |
+| Python | [`vonpay-checkout`](https://pypi.org/project/vonpay-checkout/) | `>=4.7,<5` | `4.17.0` | flask, payment-intents-python |
+| CLI | [`@vonpay/checkout-cli`](https://www.npmjs.com/package/@vonpay/checkout-cli) | not pinned | `0.27.0` | install separately for ad-hoc testing or agent-tool use |
+| MCP | [`@vonpay/checkout-mcp`](https://www.npmjs.com/package/@vonpay/checkout-mcp) | `^6.10.0` (lockfile `6.10.0`) | `8.1.0` | agent-mcp (built and checked on 6.x); install in an MCP-aware runtime (Claude Desktop, Cursor, etc.) |
 | Test cards | [`@vonpay/test-cards`](https://www.npmjs.com/package/@vonpay/test-cards) | not pinned | `0.2.1` | the sandbox test cards as data, for your own tests or tooling |
 
 Embedded card fields load the browser SDK (`vora.js`) from the CDN `<script>` - there is no npm package for it. Load a fixed version with its integrity hash, as [`checkout-embedded`](./checkout-embedded) and [`funnel-one-click-node`](./funnel-one-click-node) do (`https://js.vonpay.com/v1.54.1/vora.js` plus `integrity` and `crossorigin="anonymous"`): the browser refuses a file that does not match the hash. To move to a newer build, change the version and the hash together, taking the hash from `https://js.vonpay.com/integrity.json`. The alternative is the auto-updating channel `https://js.vonpay.com/v1/vora.js`: it gets fixes as soon as they ship, but it changes under you, so it carries no integrity hash and nothing checks what runs.
