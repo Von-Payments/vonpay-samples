@@ -63,7 +63,9 @@ jobs:
           # git grep: 0 = hits, 1 = none, 2+ = the scan itself failed. A failed
           # scan must not read as clean. (The `&& ... || rc=$?` keeps the
           # runner's default `bash -e` from stopping on "no hits".)
-          if [ "$rc" -gt 1 ]; then
+          # git grep also exits 1 when it could not read a blob (it prints an
+          # error but no hits): any error text means the scan was incomplete.
+          if [ "$rc" -gt 1 ] || [ -s "$ERR" ]; then
             echo "::error::Leak scan itself failed (git grep exit $rc): $(head -c 300 "$ERR" | tr -d '\r\n:')"
             exit 1
           fi
