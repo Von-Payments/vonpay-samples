@@ -7,18 +7,18 @@ pick a starting sample.
 
 Read this alongside [`llms.txt`](./llms.txt). Keep everything factual - no
 invented endpoints, events, or fields. Every claim below was checked against the
-samples' code and the published SDK type definitions on **2026-11-22**; when in
+samples' code and the published SDK type definitions on **2026-12-22**; when in
 doubt, the sample's own `package.json` / `requirements.txt` and the installed
 SDK's `.d.ts` files win over this page.
 
-## SDK release lines (checked 2026-11-22)
+## SDK release lines (checked 2026-12-22)
 
 | Package | Samples pin | Current release | Where |
 |---|---|---|---|
-| `@vonpay/checkout-node` | `^4.13.0` (lockfiles `4.13.0`) | `4.13.0` | npm - Node / TypeScript server SDK |
-| `vonpay-checkout` | `>=4.7,<5` | `4.13.0` | PyPI - Python server SDK (Python 3.9+) |
-| `@vonpay/checkout-mcp` | `^6.10.0` (lockfile `6.10.0`) | `6.10.0` | npm - MCP server (`agent-mcp` sample; the pinned `6.10.0` registers 35 tools, including payment reports, subscription changes, subscription products and a subscription's payment tries; `VONPAY_MCP_TOOLS=read` registers only the 14 tools that read, and the sample's config starts with it set and the version pinned (`@vonpay/checkout-mcp@6.10.0`); remove it or set it to `all` for the other tools, which on a sandbox key run with no approval prompt; on a live key every money action and subscription change waits for a person's approval in the MCP host's prompt) |
-| `@vonpay/checkout-cli` | not pinned by any sample | `0.23.0` | npm - CLI |
+| `@vonpay/checkout-node` | `^4.13.0` (lockfiles `4.13.0`) | `4.17.0` | npm - Node / TypeScript server SDK |
+| `vonpay-checkout` | `>=4.7,<5` | `4.17.0` | PyPI - Python server SDK (Python 3.9+) |
+| `@vonpay/checkout-mcp` | `^6.10.0` (lockfile `6.10.0`) | `8.1.0` | npm - MCP server (`agent-mcp` sample, built and checked on the 6.x line; the pinned `6.10.0` registers 35 tools, including payment reports, subscription changes, subscription products and a subscription's payment tries; `VONPAY_MCP_TOOLS=read` registers only the 14 tools that read, and the sample's config starts with it set and the version pinned (`@vonpay/checkout-mcp@6.10.0`); remove it or set it to `all` for the other tools, which on a sandbox key run with no approval prompt; on a live key every money action and subscription change waits for a person's approval in the MCP host's prompt) |
+| `@vonpay/checkout-cli` | not pinned by any sample | `0.27.0` | npm - CLI |
 | `@vonpay/test-cards` | not pinned by any sample | `0.2.1` | npm - the sandbox test cards as data |
 | `vora.js` | CDN only; `checkout-embedded` and `funnel-one-click-node` pin `https://js.vonpay.com/v1.54.1/vora.js` with its integrity hash (the auto-updating `/v1/` channel is a stated alternative, not the default) | published builds and hashes in `https://js.vonpay.com/integrity.json` | browser SDK for embedded card fields - **no npm package** |
 
@@ -92,7 +92,9 @@ Rules of thumb:
    `merchant.card_testing_suspected`, `subscription.created`,
    `subscription.renewed`, `subscription.payment_failed`,
    `subscription.cancelled`, `subscription.updated`,
-   `charge.duplicate_refunded` (from 4.13.0; opt-in).
+   `charge.duplicate_refunded` (from 4.13.0; opt-in), `charge.late_payment_kept`
+   (from 4.14.0; always delivered, listed or not: late money you kept, no money
+   moves, do not refund it and do not treat it as a new sale).
 
    `payment_intent.authorized` fires only for a `captureMethod: "manual"`
    payment: the money is held, not taken. Do not fulfil on it; capture or void.
@@ -274,6 +276,14 @@ Rules of thumb:
    are optional, and leaving them out silently turns the check off, so when
    there is no recorded order for this browser, do not call `confirmReturn`
    without them - refuse the page. `expectedAmount` is in minor units.
+   Two samples bind the return to a server record instead of a browser cookie:
+   in `checkout-paybylink-nextjs` the person who pays is not the person who
+   made the link, so the link's record is the binding, and
+   `platform-integrator-nextjs` checks that the order belongs to the tenant in
+   the URL. There, anyone holding the session id from the return URL can open
+   that order's confirmation page, so show on it only what the payer already
+   knows (the order reference, the amount, paid or not), never customer
+   details.
 
    From SDK 4.7.0 a return can read `paid: false` with `reason: "refunded"`: the
    money was taken and went back, so do not fulfil and do not offer to pay again. A
@@ -346,6 +356,15 @@ The local type bridges the 0.9-era samples needed are no longer required:
   in `checkout-embedded` and `checkout-paybylink-nextjs` carries a copy of
   the same table, because the server SDK cannot run in a browser.
 
+- `PaymentIntentStatus`: fulfil only on `succeeded` (or the `charge.succeeded`
+  webhook). `authorized` is a hold: capture or void it. `captured` means the
+  capture was submitted and is still pending at the processor; it can still
+  become `failed`. `processing` (typed from 4.15.0) and `requires_action`
+  without `nextAction` are not settled: do not charge again and do not
+  fulfil; read the payment again or wait for the webhook. Treat a status you
+  do not know as pending, never as paid or failed. `checkout-embedded`,
+  `funnel-one-click-node` and `saved-cards-mit` do this.
+
 None of the samples carry the old local type bridges any more; don't
 reintroduce them.
 
@@ -386,6 +405,22 @@ reintroduce them.
   session's own payment may have: never treat it as a decline, and never
   create another payment intent for this purchase. Wait for the `charge.*`
   webhook or read the session. A 503 is retried with the same key.
+- `VON_PAY_BASE_URL` is the Von Payments API host. It is optional: leave it
+  unset for `https://checkout.vonpay.com`, which serves live and test keys.
+  Your app's own public address is a different setting: `BASE_URL` in
+  `checkout-express`, `checkout-flask` and `platform-integrator-nextjs`, and
+  `NEXT_PUBLIC_BASE_URL` in `checkout-nextjs` and `checkout-paybylink-nextjs`;
+  `payment-intents-3ds` and `funnel-one-click-node` take the return address
+  as `VON_PAY_RETURN_URL`. Inside `payment-intents-node`, `saved-cards-mit` and
+  `payment-intents-python`, a constant named `BASE_URL` holds the API host
+  (read from `VON_PAY_BASE_URL`), not the app's address. Never put your app's
+  address in `VON_PAY_BASE_URL`: your secret key is sent there.
+- The Node SDK sends the API version `2026-04-14` (4.13.0 to 4.17.0) unless
+  you pass `apiVersion`. The API honours only `2026-04-14` today and serves
+  any other value as `2026-04-14` with no error (the SDK's own source comment,
+  4.17.0), so passing another date pins nothing. Only
+  `platform-integrator-nextjs` passes it, set to `2026-04-14`, to keep it
+  explicit for a platform's adapter contract.
 - Keep the staff sign-in. In `checkout-paybylink-nextjs` and
   `platform-integrator-nextjs`, `proxy.ts` puts every page and route behind
   HTTP Basic auth with `ADMIN_TOKEN`, except the buyer's return page,
