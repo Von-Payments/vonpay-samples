@@ -280,8 +280,10 @@ Rules of thumb:
    in `checkout-paybylink-nextjs` the person who pays is not the person who
    made the link, so the link's record is the binding, and
    `platform-integrator-nextjs` checks that the order belongs to the tenant in
-   the URL. There, the session id in the return URL is enough to open that
-   order's confirmation page.
+   the URL. There, anyone holding the session id from the return URL can open
+   that order's confirmation page, so show on it only what the payer already
+   knows (the order reference, the amount, paid or not), never customer
+   details.
 
    From SDK 4.7.0 a return can read `paid: false` with `reason: "refunded"`: the
    money was taken and went back, so do not fulfil and do not offer to pay again. A
@@ -407,14 +409,18 @@ reintroduce them.
   unset for `https://checkout.vonpay.com`, which serves live and test keys.
   Your app's own public address is a different setting: `BASE_URL` in
   `checkout-express`, `checkout-flask` and `platform-integrator-nextjs`, and
-  `NEXT_PUBLIC_BASE_URL` in `checkout-nextjs` and `checkout-paybylink-nextjs`.
-  Never put your app's address in `VON_PAY_BASE_URL`: your secret key is sent
-  there.
-- The Node SDK sends a fixed API version (`2026-04-14` in 4.13.0 to 4.17.0)
-  unless you pass `apiVersion`. Only `platform-integrator-nextjs` passes it,
-  because a platform's own adapter contract depends on that version. Pin it
-  where a contract of yours depends on it; otherwise the SDK release you pin
-  decides it.
+  `NEXT_PUBLIC_BASE_URL` in `checkout-nextjs` and `checkout-paybylink-nextjs`;
+  `payment-intents-3ds` and `funnel-one-click-node` take the return address
+  as `VON_PAY_RETURN_URL`. Inside `payment-intents-node`, `saved-cards-mit` and
+  `payment-intents-python`, a constant named `BASE_URL` holds the API host
+  (read from `VON_PAY_BASE_URL`), not the app's address. Never put your app's
+  address in `VON_PAY_BASE_URL`: your secret key is sent there.
+- The Node SDK sends the API version `2026-04-14` (4.13.0 to 4.17.0) unless
+  you pass `apiVersion`. The API honours only `2026-04-14` today and serves
+  any other value as `2026-04-14` with no error (the SDK's own source comment,
+  4.17.0), so passing another date pins nothing. Only
+  `platform-integrator-nextjs` passes it, set to `2026-04-14`, to keep it
+  explicit for a platform's adapter contract.
 - Keep the staff sign-in. In `checkout-paybylink-nextjs` and
   `platform-integrator-nextjs`, `proxy.ts` puts every page and route behind
   HTTP Basic auth with `ADMIN_TOKEN`, except the buyer's return page,

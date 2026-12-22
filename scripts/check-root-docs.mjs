@@ -66,7 +66,7 @@ const hidden = readdirSync(ROOT)
   .filter((d) => isRealDir(join(ROOT, d)))
   .filter((d) => existsSync(join(ROOT, d, "package.json")) || existsSync(join(ROOT, d, "requirements.txt")));
 if (hidden.length) {
-  console.error(`::error::check-root-docs: these folders hold a sample but are skipped by name; rename them: ${hidden.map(clean).join(", ")}`);
+  console.error(`::error::check-root-docs: these folders hold a package.json or requirements.txt but are skipped by name; move the sample to its own top-level folder (or tooling files into a subfolder): ${hidden.map(clean).join(", ")}`);
   process.exit(1);
 }
 

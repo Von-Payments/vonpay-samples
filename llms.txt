@@ -206,8 +206,10 @@ assuming. "Current" above is a point-in-time reading.
    checkout-paybylink-nextjs binds the return to the link's server record
    instead of a browser cookie (the payer did not make the link), and
    platform-integrator-nextjs checks the order belongs to the tenant in the
-   URL; there, the session id in the return URL is enough to open that
-   order's confirmation page.
+   URL; there, anyone holding the session id from the return URL can open
+   that order's confirmation page, so show on it only what the payer already
+   knows (the order reference, the amount, paid or not), never customer
+   details.
    expectedAmount is in minor units. Call
    `sessions.confirmReturn(params, undefined, { expectedSuccessUrl,
    expectedKeyMode, maxAgeSeconds, expectedSessionId, expectedAmount,
@@ -264,8 +266,12 @@ assuming. "Current" above is a point-in-time reading.
    https://checkout.vonpay.com, for live and test keys). Your app's own
    address is a different setting: BASE_URL in checkout-express,
    checkout-flask and platform-integrator-nextjs, NEXT_PUBLIC_BASE_URL in
-   checkout-nextjs and checkout-paybylink-nextjs. Never put your app's
-   address in VON_PAY_BASE_URL: your secret key is sent there.
+   checkout-nextjs and checkout-paybylink-nextjs; payment-intents-3ds and
+   funnel-one-click-node take the return address as VON_PAY_RETURN_URL.
+   Inside payment-intents-node, saved-cards-mit and payment-intents-python a
+   constant named BASE_URL holds the API host (from VON_PAY_BASE_URL), not
+   the app's address. Never put your app's address in VON_PAY_BASE_URL: your
+   secret key is sent there.
 
 8. A failed charge is not always "not charged".
    It moved no money ONLY when the API answered a 4xx other than 408, 409 or
@@ -301,9 +307,11 @@ the charge.succeeded webhook); `authorized` is a hold (capture or void);
 still become `failed`; `processing` (typed from 4.15.0) and
 `requires_action` without `nextAction` are not settled: do not charge again
 and do not fulfil. Treat a status you do not know as pending. The Node SDK
-sends a fixed API version (2026-04-14 in 4.13.0 to 4.17.0) unless you pass
-`apiVersion`; only platform-integrator-nextjs passes it, because a
-platform's adapter contract depends on it. None
+sends the API version 2026-04-14 (4.13.0 to 4.17.0) unless you pass
+`apiVersion`; the API honours only 2026-04-14 today and serves any other
+value as 2026-04-14 with no error (the SDK's source comment, 4.17.0), so
+another date pins nothing. Only platform-integrator-nextjs passes it, set to
+2026-04-14, to keep it explicit for a platform's adapter contract. None
 of the samples carry the old local type bridges any more; do not
 reintroduce them.
 

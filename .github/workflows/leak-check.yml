@@ -46,24 +46,34 @@ jobs:
           #                       vp_sk_test_your_secret_key_here do NOT match)
           #   whsec_              real webhook signing secrets (same heuristic)
           PATTERN='VON-[0-9]+|vp_sk_(live|test)_[A-Za-z0-9]{20,}|whsec_[A-Za-z0-9]{20,}'
-          # Every file git tracks, and nothing else: no folder-name exclusions
-          # (a tracked `build/` or `dist/` folder at any depth used to be
-          # skipped) and no lockfile exclusions. Untracked files cannot reach
-          # the repo, so they need no scan. A binary file that matches prints
-          # "Binary file <path> matches" and still fails the check.
-          HITS=$(git grep -nE "$PATTERN" -- . 2>/dev/null) && rc=0 || rc=$?
+          # Every file git tracks, read from the COMMITTED blobs (HEAD), not
+          # the checked-out copies: a .gitattributes encoding or filter set by
+          # a PR changes the bytes on disk, never the blob. No folder-name or
+          # lockfile exclusions (a tracked build/ or dist/ folder at any depth
+          # used to be skipped). A binary file that matches prints
+          # "Binary file HEAD:<path> matches" and still fails the check.
+          # Submodule contents are not in this repo's blobs, so a submodule
+          # (a gitlink, mode 160000) is refused outright.
+          if git ls-files -s | awk '$1 == "160000" { found = 1 } END { exit !found }'; then
+            echo "::error::Leak check: this repo takes no submodules (their contents cannot be scanned here)"
+            exit 1
+          fi
+          ERR=$(mktemp)
+          HITS=$(git grep -nE "$PATTERN" HEAD -- . 2>"$ERR") && rc=0 || rc=$?
           # git grep: 0 = hits, 1 = none, 2+ = the scan itself failed. A failed
           # scan must not read as clean. (The `&& ... || rc=$?` keeps the
           # runner's default `bash -e` from stopping on "no hits".)
           if [ "$rc" -gt 1 ]; then
-            echo "::error::Leak scan itself failed (grep exit $rc)"
+            echo "::error::Leak scan itself failed (git grep exit $rc): $(head -c 300 "$ERR" | tr -d '\r\n:')"
             exit 1
           fi
           if [ -n "$HITS" ]; then
-            # Print file:line only. This log is public: echoing the matched
-            # text would publish a real secret a second time.
-            echo "::error::Leak check found internal ticket IDs or secret material in customer-facing files (file:line, value withheld):"
-            printf '%s\n' "$HITS" | cut -d: -f1,2
+            # Print path:line only (fields 2-3 of HEAD:path:line:text). This
+            # log is public: echoing the matched text would publish a real
+            # secret a second time. Each line starts with fixed text, so a
+            # hostile file name cannot start a workflow command.
+            echo "::error::Leak check found internal ticket IDs or secret material in customer-facing files (path:line, value withheld):"
+            printf '%s\n' "$HITS" | cut -d: -f2,3 | tr -d '\r' | sed 's/^/  hit: /'
             exit 1
           fi
           echo "Leak check clean — no internal ticket IDs or secret material found."
