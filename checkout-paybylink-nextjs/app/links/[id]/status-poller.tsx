@@ -9,6 +9,7 @@ interface LinkState {
   transactionId?: string;
   refundedAmount?: number;
   otherPayments?: OtherPayment[];
+  needsReview?: boolean;
   reviewNote?: string;
 }
 
@@ -54,6 +55,7 @@ export default function LinkStatusPoller({ id, amount, currency, initial }: Prop
         currency={currency}
         refundedAmount={link.refundedAmount}
         otherPayments={link.otherPayments}
+        needsReview={link.needsReview}
         reviewNote={link.reviewNote}
       />
     </div>

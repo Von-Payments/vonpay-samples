@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { VonPayCheckout } from "@vonpay/checkout-node";
+import { assertMayActFor, NotAllowedForTenantError, signedInUser } from "@/lib/access";
+import { appUrl } from "@/lib/app-url";
+import { isHostedCheckoutUrl } from "@/lib/checkout-url";
 import { getTenant, getTenantCredentials } from "@/lib/tenants";
 import { getCustomer } from "@/lib/customers";
 import { getOrderById, getOrderBySession, hasRoomForOrder, saveOrder } from "@/lib/orders";
@@ -29,20 +32,34 @@ const ORDER_ID_PATTERN =
  * ⚠️ Auth: proxy.ts guards this route with ADMIN_TOKEN, and in production
  * refuses every request until ADMIN_TOKEN is set: without it, anyone who can
  * reach this route can start a checkout on any tenant's API key. Replace it
- * with your platform's own sign-in, and also check that the signed-in user is
- * allowed to act for `tenantId`.
+ * with your platform's own sign-in.
+ *
+ * ⛔ Signed in is not enough: the signed-in user must be allowed to act for
+ * `tenantId`, or one tenant's staff could start checkouts on another tenant's
+ * key. `assertMayActFor` (lib/access.ts) refuses unless your table says yes.
  *
  * The handler:
- *   1. Resolves the tenant and the customer, and looks up the tenant's vp_sk
- *   2. Builds a tenant-scoped successUrl
- *   3. Calls vonpay.sessions.create() with an Idempotency-Key
- *   4. 303-redirects to the returned checkoutUrl
+ *   1. Checks that the signed-in user may act for the tenant (403 if not)
+ *   2. Resolves the tenant and the customer, and looks up the tenant's vp_sk
+ *   3. Builds a tenant-scoped successUrl
+ *   4. Calls vonpay.sessions.create() with an Idempotency-Key
+ *   5. 303-redirects to the returned checkoutUrl, only when it is the hosted
+ *      checkout (https://checkout.vonpay.com, no user name or password)
  */
 export async function POST(req: NextRequest) {
   const formData = await req.formData();
   const tenantId = String(formData.get("tenantId") ?? "");
   const orderId = String(formData.get("orderId") ?? "");
   const customerId = String(formData.get("customerId") ?? "");
+
+  // First: may this user act for this tenant? Asked before the tenant is
+  // looked up, so a refused user learns nothing about which tenants exist.
+  try {
+    assertMayActFor(signedInUser(req.headers.get("authorization")), tenantId);
+  } catch (err) {
+    if (!(err instanceof NotAllowedForTenantError)) throw err;
+    return NextResponse.json({ error: "not_allowed_for_tenant" }, { status: 403 });
+  }
 
   const tenant = getTenant(tenantId);
   if (!tenant) {
@@ -73,7 +90,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "too_many_orders" }, { status: 503 });
   }
 
-  const baseUrl = process.env.BASE_URL ?? new URL(req.url).origin;
+  const baseUrl = appUrl();
   const vonpay = new VonPayCheckout({
     apiKey: credentials.vpSk,
     // Pin the API version. The platform's adapter contract changes
@@ -133,8 +150,14 @@ export async function POST(req: NextRequest) {
         console.error(`Order id ${orderId} reused for another customer of tenant ${tenantId}; refused.`);
         return NextResponse.json({ error: "order_id_reused" }, { status: 409 });
       }
+      // ⛔ The buyer is sent only to the hosted checkout: any other address is refused, never followed.
+      if (!isHostedCheckoutUrl(session.checkoutUrl)) return refuseCheckoutUrl(tenantId);
       return NextResponse.redirect(session.checkoutUrl, 303);
     }
+
+    // ⛔ Checked BEFORE the order is recorded: a session whose checkout address
+    // is not the hosted checkout is never stored and never followed.
+    if (!isHostedCheckoutUrl(session.checkoutUrl)) return refuseCheckoutUrl(tenantId);
 
     // Remember which tenant and order this session pays for, on YOUR server.
     // The confirm page looks the order up from this record, never from the URL.
@@ -162,4 +185,13 @@ export async function POST(req: NextRequest) {
       { status: 502 },
     );
   }
+}
+
+/**
+ * The session's checkout address is not the hosted checkout. The buyer is not
+ * sent there: the route answers 502, and logs no address (it is not ours).
+ */
+function refuseCheckoutUrl(tenantId: string) {
+  console.error(`Session for tenant ${tenantId} has a checkout address that is not the hosted checkout; refused.`);
+  return NextResponse.json({ error: "session_create_failed" }, { status: 502 });
 }

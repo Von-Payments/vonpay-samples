@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { VonPayCheckout } from "@vonpay/checkout-node";
+import { appUrl } from "@/lib/app-url";
 import { CHECKOUT_COOKIE, hasRoomForCheckout, saveOrder } from "@/lib/orders";
 
 const vonpay = new VonPayCheckout({
@@ -30,7 +31,7 @@ export async function POST() {
   const orderId = `order_${crypto.randomUUID()}`;
   const amount = 2500;
   const currency = "USD";
-  const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
+  const baseUrl = appUrl();
   try {
     const session = await vonpay.sessions.create(
       {

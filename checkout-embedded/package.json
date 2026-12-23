@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@vonpay/checkout-node": "^4.13.0",
+    "@vonpay/checkout-node": "^4.17.0",
     "express": "^5.3.0"
   },
   "devDependencies": {

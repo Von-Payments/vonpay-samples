@@ -99,3 +99,21 @@ export function getOrderById(tenantId: string, orderId: string): OrderRecord | u
   }
   return undefined;
 }
+
+/**
+ * Mark the order paid, keyed on the ORDER: true only for the one call that
+ * moves it from unpaid (no status, or "failed") to "paid". Fulfil only when it
+ * returns true. Any other event about the same payment (another event id, or
+ * one that arrives while the first is still being handled) then finds the
+ * order paid and fulfils nothing. An order held for review stays held.
+ *
+ * In a database this is one conditional update, `UPDATE orders SET status =
+ * 'paid' WHERE tenant_id = $1 AND id = $2 AND (status IS NULL OR status =
+ * 'failed')`: true when it changed a row. Queue the fulfilment in the same
+ * transaction, so a failure leaves neither.
+ */
+export function claimPaid(order: OrderRecord): boolean {
+  if (order.status !== undefined && order.status !== "failed") return false;
+  order.status = "paid";
+  return true;
+}

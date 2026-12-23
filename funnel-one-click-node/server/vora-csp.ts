@@ -59,6 +59,29 @@ function refuseUnsafeKeyword(directive: string, source: string): void {
   );
 }
 
+/**
+ * ⛔ A wildcard host (`https://*.host`) in script-src or frame-src lets the page
+ * run scripts or open frames from EVERY name under that host, including one
+ * nobody watches. Refused there, whatever the file says, except the wildcards
+ * below: the payment provider's own documented ones, which its card fields and
+ * wallet frames load from. (connect-src and img-src may hold a wildcard: they
+ * run no code on the page.) Add a name here only from the provider's own
+ * security documentation.
+ */
+const ALLOWED_WILDCARDS: Readonly<Record<string, readonly string[]>> = {
+  "script-src": ["https://*.js.stripe.com"],
+  "frame-src": ["https://*.js.stripe.com", "https://*.link.com"],
+};
+
+function refuseWildcard(directive: string, source: string): void {
+  if (!source.startsWith("https://*.")) return;
+  const allowed = ALLOWED_WILDCARDS[directive];
+  if (allowed === undefined || allowed.includes(source)) return;
+  throw new Error(
+    `csp.json's ${directive} holds the wildcard ${source}. This page never allows a wildcard host there (only ${allowed.join(", ")}), so it will not start with this list`,
+  );
+}
+
 /** A sha384 in Subresource Integrity form: `sha384-` and 64 base64 characters. */
 const SHA384 = /^sha384-[A-Za-z0-9+/]{64}$/;
 
@@ -145,7 +168,10 @@ export function voraSources(file: unknown, version: string, mode: KeyMode): Reco
     if (!(VORA_DIRECTIVES as readonly string[]).includes(name)) throw new Error(`csp.json names an unexpected directive: ${name}`);
     if (!Array.isArray(sources)) throw new Error(`csp.json's ${name} is not a list`);
     for (const source of sources) {
-      if (typeof source === "string") refuseUnsafeKeyword(name, source);
+      if (typeof source === "string") {
+        refuseUnsafeKeyword(name, source);
+        refuseWildcard(name, source);
+      }
       if (typeof source !== "string" || !SOURCE.test(source)) {
         throw new Error(`csp.json's ${name} holds a source this page will not use: ${JSON.stringify(source)}`);
       }

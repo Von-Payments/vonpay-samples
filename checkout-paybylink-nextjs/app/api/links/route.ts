@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { VonPayCheckout } from "@vonpay/checkout-node";
+import { VonPayCheckout, minorUnitDigits } from "@vonpay/checkout-node";
+import { appUrl } from "@/lib/app-url";
+import { formatMinorAmount } from "@/lib/money";
 import { hasRoomForLink, saveLink, listLinks, type PayLink } from "@/lib/storage";
 
 const vonpay = new VonPayCheckout({
@@ -13,16 +15,37 @@ const vonpay = new VonPayCheckout({
   // },
 });
 
+/**
+ * The most one pay link may ask for, in MAJOR units, for each currency this
+ * shop takes. A link for more is refused: an extra zero typed by mistake should
+ * not reach a buyer, and whoever gets hold of the dashboard password cannot
+ * make a link for any figure. A currency not listed here is refused. Set your
+ * own currencies and figures.
+ */
+const MAX_LINK_AMOUNT: Readonly<Record<string, number>> = {
+  USD: 10_000,
+  EUR: 10_000,
+  GBP: 10_000,
+  CAD: 15_000,
+  AUD: 15_000,
+  JPY: 1_500_000,
+};
+
 // Auth: proxy.ts guards this route (ADMIN_TOKEN). In production it refuses
 // every request until ADMIN_TOKEN is set: POST creates real sessions against
 // your API key, and GET lists every link you've ever made. Replace it with
 // your own sign-in before handing this to real merchants.
 export async function POST(req: NextRequest) {
-  const body = (await req.json()) as {
-    amount?: number;
-    currency?: string;
-    description?: string;
-  };
+  let body: { amount?: number; currency?: string; description?: string };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    // Not JSON (or an empty body): the caller's mistake, so 400, not a 500.
+    return NextResponse.json({ error: "the body must be JSON" }, { status: 400 });
+  }
+  if (body === null || typeof body !== "object") {
+    return NextResponse.json({ error: "the body must be a JSON object" }, { status: 400 });
+  }
 
   const amount = Number(body.amount);
   const currency = (body.currency ?? "USD").toUpperCase();
@@ -34,6 +57,24 @@ export async function POST(req: NextRequest) {
   if (!/^[A-Z]{3}$/.test(currency)) {
     return NextResponse.json({ error: "currency must be a 3-letter ISO code" }, { status: 400 });
   }
+  // How many decimals the currency has, from the SDK (the API's own table:
+  // JPY has 0, USD 2, KWD 3). A code with no known number is refused: the
+  // amount in minor units could not be read the same way by both sides.
+  const digits = minorUnitDigits(currency);
+  if (digits === undefined) {
+    return NextResponse.json({ error: `currency ${currency} has no known number of decimals` }, { status: 400 });
+  }
+  const maxMajor = Object.hasOwn(MAX_LINK_AMOUNT, currency) ? MAX_LINK_AMOUNT[currency] : undefined;
+  if (maxMajor === undefined) {
+    return NextResponse.json({ error: `currency ${currency} is not one this shop takes` }, { status: 400 });
+  }
+  const maxMinor = maxMajor * 10 ** digits;
+  if (amount > maxMinor) {
+    return NextResponse.json(
+      { error: `amount is over the limit for one link (${formatMinorAmount(maxMinor, currency)})` },
+      { status: 400 },
+    );
+  }
   if (!description) {
     return NextResponse.json({ error: "description is required" }, { status: 400 });
   }
@@ -42,7 +83,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Too many pay links. Please try again later." }, { status: 503 });
   }
 
-  const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
+  const baseUrl = appUrl();
   const linkId = crypto.randomUUID();
 
   try {

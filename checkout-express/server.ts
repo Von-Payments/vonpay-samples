@@ -32,6 +32,12 @@ function formatMinorAmount(amount: number, currency: string): string {
 const app = express();
 const port = parseInt(process.env.PORT ?? "3000", 10);
 
+// The old name of APP_URL: say so instead of starting with the wrong address.
+if (process.env.BASE_URL !== undefined && process.env.APP_URL === undefined) {
+  console.error("BASE_URL was renamed to APP_URL. Rename it in .env.");
+  process.exit(1);
+}
+
 const apiKey = process.env.VON_PAY_SECRET_KEY!;
 // Per-endpoint webhook signing secret (whsec_…), shown once when you create
 // the webhook endpoint. This is NOT your API key — verifying with the API key
@@ -59,16 +65,51 @@ const baseUrl =
 // nobody knows.
 const vonpay = new VonPayCheckout({ apiKey, baseUrl, timeout: 10_000, maxRetries: 1 });
 
+// ⛔ The buyer is sent only to the hosted checkout: an https (or, for a local
+// API, http) address on the API's own host, with no user name or password in it.
+// The checkout page lives on that host (no separate host). Any other address is
+// refused, never followed.
+const checkoutOrigin = new URL(baseUrl);
+function isHostedCheckoutUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === checkoutOrigin.protocol &&
+    url.host === checkoutOrigin.host &&
+    url.username === "" &&
+    url.password === ""
+  );
+}
+
+// Every response: no framing (a framed Pay button can be clicked by a buyer who
+// cannot see it), a content policy that allows nothing these pages do not use
+// (they load no script, style or image), no type guessing, and a Referer that
+// carries only the origin to another site. `/success` sends no Referer at all.
+// No `form-action`: the Pay form's answer redirects to the checkout page, and
+// browsers check that redirect against `form-action` too.
+app.use((_req, res, next) => {
+  res.setHeader("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+
 // Capture the RAW body for the webhook route (a Buffer, byte-faithful) — the
 // HMAC must be computed over the exact bytes Von Payments signed, so this must
 // run BEFORE express.json(). express.json() elsewhere is fine for normal routes.
 app.post("/webhooks", express.raw({ type: "application/json" }));
 app.use(express.json());
 
-// This app's own public address (set BASE_URL when deployed, e.g.
+// This app's own public address (set APP_URL when deployed, e.g.
 // https://shop.example.com). The return URL and the cookie below are built
 // from it; on https the cookie is marked Secure.
-const appUrl = (process.env.BASE_URL ?? `http://localhost:${port}`).replace(/\/+$/, "");
+const appUrl = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/+$/, "");
 
 // ── Your order records ───────────────────────────────────────────────
 // The order each checkout session was created for, keyed by session id.
@@ -139,24 +180,63 @@ function hasRoomForCheckout(): boolean {
   return ordersBySession.size < MAX_STORED_CHECKOUTS;
 }
 
-// Webhook event ids (`vp_evt_*`) already processed to completion. Recorded
-// only AFTER the handler succeeded, so a failed attempt is retried, not
-// dropped. A real app keeps these in a table with a UNIQUE event id. This Set
-// keeps the newest HANDLED_EVENT_CAP ids, so a flood of signed deliveries
-// cannot grow it without limit.
-const handledEventIds = new Set<string>();
+// Webhook event ids (`vp_evt_*`): "processing" while one delivery handles the
+// event, "done" once the handler succeeded. A real app keeps these in a table
+// with a UNIQUE event id. This map keeps at most HANDLED_EVENT_CAP ids, so a
+// flood of signed deliveries cannot grow it without limit.
+const handledEventIds = new Map<string, "processing" | "done">();
 const HANDLED_EVENT_CAP = 10_000;
 
-function markEventHandled(eventId: string): void {
-  if (handledEventIds.has(eventId)) return;
+/**
+ * Claim an event BEFORE handling it: "claimed" when this delivery now owns it,
+ * else the state another delivery left ("processing" or "done").
+ *
+ * ⛔ Claim first, record "done" only on success. Checking, handling, then
+ * marking lets a retry that arrives during a slow handler run it twice; marking
+ * "done" on arrival drops the event for good when the handler fails. In a
+ * database: INSERT the event id as 'processing' with ON CONFLICT DO NOTHING.
+ */
+function claimEvent(eventId: string): "claimed" | "processing" | "done" {
+  const state = handledEventIds.get(eventId);
+  if (state !== undefined) return state;
   if (handledEventIds.size >= HANDLED_EVENT_CAP) {
-    // Forget the oldest id (a Set iterates in insertion order). ⚠️ A forgotten
-    // id reads as new again if it is ever redelivered: one more reason to keep
-    // these in a database table in production.
-    const oldest = handledEventIds.values().next().value;
-    if (oldest !== undefined) handledEventIds.delete(oldest);
+    // Forget the oldest finished id (a Map iterates in insertion order). ⚠️ A
+    // forgotten id reads as new again if it is ever redelivered: one more
+    // reason to keep these in a database table in production.
+    for (const [old, s] of handledEventIds) {
+      if (s === "done") {
+        handledEventIds.delete(old);
+        break;
+      }
+    }
   }
-  handledEventIds.add(eventId);
+  handledEventIds.set(eventId, "processing");
+  return "claimed";
+}
+
+/** The handler succeeded: the event is done (moved to newest, for the cap). */
+function finishEvent(eventId: string): void {
+  handledEventIds.delete(eventId);
+  handledEventIds.set(eventId, "done");
+}
+
+/** The handler failed: free the claim, so the retry runs the handler again. */
+function releaseEvent(eventId: string): void {
+  if (handledEventIds.get(eventId) === "processing") handledEventIds.delete(eventId);
+}
+
+/**
+ * Mark the order paid, once: true when this call moved it to "paid". A second
+ * event for the same order (a second payment on the session, say) changes
+ * nothing. In a database this is one conditional write in the same transaction
+ * as the fulfilment job it queues: `UPDATE orders SET status = 'paid' WHERE id
+ * = $1 AND status IN ('pending', 'failed') RETURNING id`.
+ */
+function claimPaid(order: OrderRecord): boolean {
+  // Only from pending or failed: an order held for a person stays held.
+  if (order.status !== "pending" && order.status !== "failed") return false;
+  order.status = "paid";
+  return true;
 }
 
 function readCookie(header: string | undefined, name: string): string | undefined {
@@ -200,6 +280,8 @@ app.post("/checkout", async (_req, res) => {
       // Key on YOUR order id. Here orderId is made per request, so this only dedupes the SDK's own retry of this call; to dedupe a double-click or refresh, create the order first and reuse its id.
       { idempotencyKey: `session:${orderId}` },
     );
+    // ⛔ The buyer is sent only to the hosted checkout (see isHostedCheckoutUrl).
+    if (!isHostedCheckoutUrl(session.checkoutUrl)) throw new Error("The session's checkout address is not the hosted checkout");
     // Remember which order this session pays for, on YOUR server. The return
     // page looks the order up from this record, never from the URL.
     const checkoutRef = randomUUID();
@@ -233,7 +315,28 @@ app.post("/checkout", async (_req, res) => {
 });
 
 // ── Webhook handler ──────────────────────────────────────────────────
-app.post("/webhooks", (req, res) => {
+
+/**
+ * The amount and currency a charge.succeeded paid. An event can leave either
+ * out (`null`); then the session is read back from the API with your key, and
+ * its figures stand in (a session is paid for its own amount). Throws when the
+ * read fails, so the delivery is answered 500 and retried. `undefined` for a
+ * figure the read did not give either.
+ */
+async function paidFigures(
+  sessionId: string,
+  amount: number | null | undefined,
+  currency: string | null | undefined,
+): Promise<{ amount?: number; currency?: string }> {
+  if (typeof amount === "number" && typeof currency === "string") return { amount, currency };
+  const session = await vonpay.sessions.get(sessionId);
+  return {
+    amount: typeof amount === "number" ? amount : typeof session.amount === "number" ? session.amount : undefined,
+    currency: typeof currency === "string" ? currency : typeof session.currency === "string" ? session.currency : undefined,
+  };
+}
+
+app.post("/webhooks", async (req, res) => {
   // The signed timestamp lives INSIDE the x-vonpay-signature header
   // (t=<unix>,v1=<hex>) — there is no separate timestamp header.
   const signature = req.headers["x-vonpay-signature"] as string;
@@ -258,11 +361,18 @@ app.post("/webhooks", (req, res) => {
     return;
   }
 
-  // Dedupe on `event.id` (`vp_evt_*`), unique per outbound event. A
-  // redelivery (after a timeout or a 5xx, or a manual resend) carries the same
-  // id: acknowledge it with 200 and do nothing else.
-  if (handledEventIds.has(event.id)) {
+  // Claim `event.id` (`vp_evt_*`, unique per outbound event) BEFORE handling
+  // it. A redelivery (after a timeout or a 5xx, or a manual resend) carries the
+  // same id: once done, acknowledge it with 200 and do nothing else. While
+  // another delivery of it is still being handled, answer 409, not 200: if that
+  // one fails, the event must still be retried.
+  const claim = claimEvent(event.id);
+  if (claim === "done") {
     res.json({ received: true, deduped: true });
+    return;
+  }
+  if (claim === "processing") {
+    res.status(409).json({ error: "Event is being processed" });
     return;
   }
 
@@ -285,8 +395,9 @@ app.post("/webhooks", (req, res) => {
         // cannot make the order appear. ⚠ The buyer may have paid, so a person
         // checks it: `sessions.get(session_id)` returns the metadata you set
         // (`order_id`), then they fulfil or refund it.
-        const order = event.data.session_id ? ordersBySession.get(event.data.session_id) : undefined;
-        if (!order) {
+        const sessionId = event.data.session_id;
+        const order = sessionId ? ordersBySession.get(sessionId) : undefined;
+        if (!sessionId || !order) {
           console.warn(`Webhook ${event.type} ${event.id}: no order for this session; nothing fulfilled. Check this payment by hand.`);
           break;
         }
@@ -300,22 +411,34 @@ app.post("/webhooks", (req, res) => {
         }
         // ⛔ Check what was paid against the order before fulfilling. A
         // payment for another amount or currency is not this order as priced:
-        // hold it for a person. A field the event leaves out is not a mismatch.
-        const { amount, currency } = event.data;
-        const amountDiffers = typeof amount === "number" && amount !== order.amount;
-        const currencyDiffers = typeof currency === "string" && currency.toUpperCase() !== order.currency;
-        if (amountDiffers || currencyDiffers) {
-          order.status = "needs_review";
-          console.error(`Order ${order.orderId}: paid ${amount} ${currency}, expected ${order.amount} ${order.currency}. Not fulfilled.`);
+        // hold it for a person. A figure the event leaves out is read back
+        // from the API; one nobody can confirm is held too, never assumed.
+        const { amount, currency } = await paidFigures(sessionId, event.data.amount, event.data.currency);
+        if (amount !== order.amount || currency?.toUpperCase() !== order.currency) {
+          // ⛔ A paid order stays paid: a second payment for another amount is
+          // a possible double payment for a person to check, not a reason to
+          // undo the first one.
+          if (order.status === "pending" || order.status === "failed") {
+            order.status = "needs_review";
+            console.error(`Order ${order.orderId}: paid ${amount ?? "unknown amount"} ${currency ?? "unknown currency"}, expected ${order.amount} ${order.currency}. Not fulfilled.`);
+          } else {
+            console.warn(`Order ${order.orderId} is ${order.status}: another payment of ${amount ?? "unknown amount"} ${currency ?? "unknown currency"} arrived. Order unchanged; check for a double payment by hand.`);
+          }
           break;
         }
-        // Only from pending or failed: an order held for a person stays held.
-        if (order.status === "pending" || order.status === "failed") {
-          order.status = "paid";
-          // Replace this with your order-fulfillment logic (mark the order row
-          // paid, ship, send the receipt). Pass `event.data.transaction_id` to
-          // your fulfillment system but avoid logging it verbatim.
+        // ⛔ Mark the ORDER paid once. A second event for an order already
+        // paid (a second payment on the same session, say) fulfils nothing:
+        // the buyer may have paid twice, so a person checks it.
+        if (claimPaid(order)) {
+          // Replace this with your order-fulfillment logic (ship, send the
+          // receipt), queued in the same transaction that marks the order
+          // paid. Pass `event.data.transaction_id` to your fulfillment system
+          // but avoid logging it verbatim.
+          // ⚠ If fulfilment fails after the order is marked paid, put the order back to
+          // pending (or failed) in the same transaction, so the redelivery fulfils it.
           console.log(`Order ${order.orderId} paid.`);
+        } else {
+          console.warn(`Order ${order.orderId}: a payment arrived for an order that is ${order.status}. Not fulfilled again; check it by hand.`);
         }
         break;
       }
@@ -328,20 +451,33 @@ app.post("/webhooks", (req, res) => {
         if (order?.status === "pending") order.status = "failed";
         break;
       }
+      case "charge.late_payment_kept": {
+        // Late money whose automatic give-back failed for good: it stays with
+        // you. No money moves on this event. An order still unpaid here was
+        // paid after all, late: hold it for a person, who fulfils it or
+        // refunds the payment. A paid order stays paid.
+        const order = event.data.session_id ? ordersBySession.get(event.data.session_id) : undefined;
+        if (order?.status === "pending" || order?.status === "failed") {
+          order.status = "needs_review";
+          console.warn(`Order ${order.orderId}: a late payment for it was kept. Held for a person: fulfil it or refund it.`);
+        }
+        break;
+      }
       default:
         // Unknown event type — accept the webhook (ack 200) but take no action.
         break;
     }
   } catch (err) {
-    // OUR handler failed (a database write, say). 500 so the sender retries;
-    // the event is not recorded, so the retry runs the handler again.
+    // OUR handler failed (a database write, an API read). Free the claim and
+    // answer 500, so the sender retries and the retry runs the handler again.
+    releaseEvent(event.id);
     console.error("Webhook handler failed:", err instanceof Error ? err.message : String(err));
     res.status(500).json({ error: "Handler failed" });
     return;
   }
 
-  // Record the event only now, after it was processed without throwing.
-  markEventHandled(event.id);
+  // Record the event as done only now, after it was processed without throwing.
+  finishEvent(event.id);
   res.json({ received: true });
 });
 

@@ -12,12 +12,18 @@ import { nextWithContentSecurityPolicy } from "./lib/csp";
  *
  * How it works:
  *   - ADMIN_TOKEN set: every request here needs HTTP Basic auth whose password
- *     is ADMIN_TOKEN (any user name). The browser asks once and then sends it
- *     on every page load and form post.
+ *     is ADMIN_TOKEN. Sign in with the user name `admin`: it is the only user
+ *     TENANT_ACCESS (lib/access.ts) lists, so any other user name gets past
+ *     the password but is refused (403) for every tenant. The browser asks
+ *     once and then sends it on every page load and form post.
  *   - ADMIN_TOKEN not set and NODE_ENV=production (`next start`, or a
  *     production deploy): every request here is refused with 403. The routes
  *     are never left open by a missing setting.
  *   - ADMIN_TOKEN not set otherwise (`npm run dev`): open, for local testing.
+ *   - ADMIN_TOKEN shorter than 32 characters: refused with 403, in every mode.
+ *   - 10 wrong passwords from one address in 15 minutes: that address gets 429
+ *     until the 15 minutes end (see clientAddress for where the address comes
+ *     from).
  *   - A request that changes something (anything but GET / HEAD) must also come
  *     from this site's own pages. The browser re-sends the Basic password on
  *     its own, so without this check another web site could make a signed-in
@@ -59,11 +65,28 @@ function signInRefusal(req: NextRequest): NextResponse | undefined {
     }
     return undefined;
   }
+  if (token.length < MIN_ADMIN_TOKEN_LENGTH) {
+    return new NextResponse(
+      `ADMIN_TOKEN is shorter than ${MIN_ADMIN_TOKEN_LENGTH} characters. These pages are closed until it is longer.`,
+      { status: 403 },
+    );
+  }
 
   if (!fromThisSite(req)) {
     return new NextResponse("Cross-site request refused.", { status: 403 });
   }
+  const address = clientAddress(req);
+  const now = Date.now();
+  if (tooManyFailedSignIns(address, now)) {
+    return new NextResponse("Too many wrong passwords. Try again later.", {
+      status: 429,
+      headers: { "Retry-After": String(Math.ceil(FAILED_SIGN_IN_WINDOW_MS / 1000)) },
+    });
+  }
   if (!sameText(basicAuthPassword(req), token)) {
+    // A request with no password at all is a browser's first visit, before it
+    // asks: not a failed attempt.
+    if (req.headers.has("authorization")) recordFailedSignIn(address, now);
     return new NextResponse("Sign in required.", {
       status: 401,
       headers: { "WWW-Authenticate": 'Basic realm="Platform", charset="UTF-8"' },
@@ -115,6 +138,62 @@ function basicAuthPassword(req: NextRequest): string {
   } catch {
     return "";
   }
+}
+
+/**
+ * The shortest ADMIN_TOKEN accepted. A short password can be guessed by trying
+ * many; 32 random characters cannot. A shorter one keeps these pages closed.
+ */
+const MIN_ADMIN_TOKEN_LENGTH = 32;
+
+/**
+ * Wrong passwords allowed from one address in FAILED_SIGN_IN_WINDOW_MS. After
+ * that, the address gets 429 until the window ends. In memory, per process,
+ * and at most FAILED_SIGN_IN_ADDRESS_CAP addresses (the oldest is forgotten).
+ */
+const MAX_FAILED_SIGN_INS = 10;
+const FAILED_SIGN_IN_WINDOW_MS = 15 * 60 * 1000;
+const FAILED_SIGN_IN_ADDRESS_CAP = 10_000;
+const signInHolder = globalThis as typeof globalThis & {
+  __vonpaySampleFailedSignIns?: Map<string, { since: number; count: number }>;
+};
+const failedSignIns = (signInHolder.__vonpaySampleFailedSignIns ??= new Map<string, { since: number; count: number }>());
+
+/**
+ * The caller's address: the first one in `X-Forwarded-For`. ⚠ Trust it only
+ * behind a proxy that sets this header itself (Vercel does). Elsewhere the
+ * caller can write any address there, so set your proxy to overwrite it.
+ * Without the header, every caller shares one count.
+ */
+function clientAddress(req: NextRequest): string {
+  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+}
+
+/** True when this address has used up its wrong passwords for the current window. */
+function tooManyFailedSignIns(address: string, now: number): boolean {
+  const entry = failedSignIns.get(address);
+  if (entry === undefined) return false;
+  if (now - entry.since >= FAILED_SIGN_IN_WINDOW_MS) {
+    failedSignIns.delete(address);
+    return false;
+  }
+  return entry.count >= MAX_FAILED_SIGN_INS;
+}
+
+/** Count one wrong password from this address. */
+function recordFailedSignIn(address: string, now: number): void {
+  const entry = failedSignIns.get(address);
+  if (entry !== undefined && now - entry.since < FAILED_SIGN_IN_WINDOW_MS) {
+    entry.count += 1;
+    return;
+  }
+  failedSignIns.delete(address);
+  if (failedSignIns.size >= FAILED_SIGN_IN_ADDRESS_CAP) {
+    // Forget the oldest address (a Map iterates in insertion order).
+    const oldest = failedSignIns.keys().next().value;
+    if (oldest !== undefined) failedSignIns.delete(oldest);
+  }
+  failedSignIns.set(address, { since: now, count: 1 });
 }
 
 /** Compare without stopping at the first different character, so timing does not reveal the token. */

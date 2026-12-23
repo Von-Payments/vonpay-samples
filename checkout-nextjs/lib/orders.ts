@@ -50,16 +50,18 @@ export const FREE_AFTER_EXPIRY_MS = 5 * 24 * 60 * 60 * 1000;
 const store = globalThis as typeof globalThis & {
   __vonpaySampleOrders?: Map<string, OrderRecord>;
   __vonpaySampleCheckoutRefs?: Map<string, string>;
-  __vonpaySampleHandledEvents?: Set<string>;
+  __vonpaySampleWebhookEvents?: Map<string, EventState>;
 };
 const ordersBySession = (store.__vonpaySampleOrders ??= new Map<string, OrderRecord>());
 const sessionByCheckoutRef = (store.__vonpaySampleCheckoutRefs ??= new Map<string, string>());
-// Webhook event ids (`vp_evt_*`) processed to completion. A real app keeps
-// these in a table with a UNIQUE event id. This Set keeps the newest
-// HANDLED_EVENT_CAP ids, so a flood of signed deliveries cannot grow it
+/** Where a webhook event (`vp_evt_*`) stands: a delivery is handling it now, or it was handled. */
+export type EventState = "handling" | "handled";
+// Webhook event ids, claimed before they are handled. A real app keeps these
+// in a table with a UNIQUE event id (see claimEvent). This Map keeps the
+// newest HANDLED_EVENT_CAP ids, so a flood of signed deliveries cannot grow it
 // without limit.
 export const HANDLED_EVENT_CAP = 10_000;
-const handledEventIds = (store.__vonpaySampleHandledEvents ??= new Set<string>());
+const webhookEvents = (store.__vonpaySampleWebhookEvents ??= new Map<string, EventState>());
 
 /**
  * Make room by forgetting orders nobody can pay any more: unpaid ("pending" or
@@ -108,20 +110,64 @@ export function getOrderBySession(sessionId: string): OrderRecord | undefined {
   return ordersBySession.get(sessionId);
 }
 
-/** Peek: has this webhook event already been processed? Does not record. */
-export function eventAlreadyHandled(eventId: string): boolean {
-  return handledEventIds.has(eventId);
-}
-
-/** Record a webhook event as processed. Call only AFTER the handler succeeded. */
-export function markEventHandled(eventId: string): void {
-  if (handledEventIds.has(eventId)) return;
-  if (handledEventIds.size >= HANDLED_EVENT_CAP) {
-    // Forget the oldest id (a Set iterates in insertion order). ⚠️ A forgotten
+/**
+ * Claim a webhook event BEFORE acting on it.
+ * - "claimed": this delivery now holds the event. Handle it, then call
+ *   `finishEvent`, or `releaseEvent` if the handler fails.
+ * - "handling": another delivery of the same event is being handled now.
+ * - "handled": the event was handled already.
+ *
+ * ⛔ Claim first. "Check, act, then record" lets a slow handler and a
+ * redelivery (sent because the first answer was slow) both pass the check and
+ * both act. In a database the claim is one insert into a table with a UNIQUE
+ * event id, as `handling`: a second insert of the same id fails.
+ */
+export function claimEvent(eventId: string): "claimed" | EventState {
+  const state = webhookEvents.get(eventId);
+  if (state !== undefined) return state;
+  if (webhookEvents.size >= HANDLED_EVENT_CAP) {
+    // Forget the oldest id (a Map iterates in insertion order). ⚠️ A forgotten
     // id reads as new again if it is ever redelivered: one more reason to keep
     // these in a database table in production.
-    const oldest = handledEventIds.values().next().value;
-    if (oldest !== undefined) handledEventIds.delete(oldest);
+    const oldest = webhookEvents.keys().next().value;
+    if (oldest !== undefined) webhookEvents.delete(oldest);
   }
-  handledEventIds.add(eventId);
+  webhookEvents.set(eventId, "handling");
+  return "claimed";
+}
+
+/** Record a claimed event as handled. Call only AFTER the handler succeeded. */
+export function finishEvent(eventId: string): void {
+  webhookEvents.set(eventId, "handled");
+}
+
+/**
+ * Give back the claim of an event whose handler failed, so its redelivery runs
+ * the handler again. A handled event stays handled.
+ */
+export function releaseEvent(eventId: string): void {
+  if (webhookEvents.get(eventId) === "handling") webhookEvents.delete(eventId);
+}
+
+/** Peek: was this webhook event handled to completion? Does not claim it. */
+export function eventAlreadyHandled(eventId: string): boolean {
+  return webhookEvents.get(eventId) === "handled";
+}
+
+/**
+ * Mark the order paid, keyed on the ORDER: true only for the one call that
+ * moves it from unpaid ("pending" or "failed") to "paid". Fulfil only when it
+ * returns true. Any other event about the same payment (another event id, or
+ * one that arrives while the first is still being handled) then finds the
+ * order paid and fulfils nothing. An order held for review stays held.
+ *
+ * In a database this is one conditional update, `UPDATE orders SET status =
+ * 'paid' WHERE id = $1 AND status IN ('pending', 'failed')`: true when it
+ * changed a row. Queue the fulfilment in the same transaction, so a failure
+ * leaves neither.
+ */
+export function claimPaid(order: OrderRecord): boolean {
+  if (order.status !== "pending" && order.status !== "failed") return false;
+  order.status = "paid";
+  return true;
 }

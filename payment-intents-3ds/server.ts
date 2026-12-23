@@ -18,17 +18,22 @@
  *                        authorized      → no challenge; capture immediately
  *                        failed          → surface the decline
  *                        anything else   → pending: wait for the webhook
+ *                                          (`captured` too: the capture was
+ *                                          sent and the processor has not
+ *                                          confirmed it yet)
  *                      A second /charge on an order that holds or took money,
  *                      or whose result is not known yet, answers 409.
  *   GET  /3ds/return   Where the issuer sends the buyer back. Reads the payment
- *                      from the API and captures it if the money is held. It
- *                      never fulfills: that waits for the webhook.
- *   POST /webhooks     Verify the signature, then act on payment_intent.* to
- *                      confirm the post-challenge terminal state and update
- *                      the order. payment_intent.authorized also captures a
- *                      payment that passed the bank's check.
+ *                      from the API and, in the browser that started the
+ *                      order, captures it if the money is held. It never
+ *                      fulfills: that waits for the webhook.
+ *   POST /webhooks     Verify the signature, answer 200 at once, then act on
+ *                      payment_intent.* to confirm the post-challenge terminal
+ *                      state and update the order. payment_intent.authorized
+ *                      also starts the capture of a payment that passed the
+ *                      bank's check.
  *
- * Written against @vonpay/checkout-node 4.x — 4.7.0 or later. 2.5.0 is the
+ * Written against @vonpay/checkout-node 4.x — 4.17.0 or later. 2.5.0 is the
  * first release that types `returnUrl` on `paymentIntents.create`, and 2.7.0
  * the first that types `test_event` on webhook events. Every field
  * this sample sends and reads is on the SDK's typed surface: no casts, no local
@@ -123,11 +128,21 @@ function extractRedirectUrl(intent: PaymentIntent): string | null {
   const action = intent.nextAction;
   if (action?.type !== "redirect_to_url") return null;
   const url = action.redirectToUrl?.url;
-  // The URL comes from a trusted source (the API), but we still validate the
-  // scheme before handing it to res.redirect — never redirect a browser to a
-  // javascript:/data: URL even if a response were ever malformed.
-  if (typeof url === "string" && /^https?:\/\//i.test(url)) return url;
-  return null;
+  if (typeof url !== "string") return null;
+  // The URL comes from a trusted source (the API), but we still check it before
+  // handing it to res.redirect: never send a buyer's browser to a plain-http,
+  // javascript: or data: address, or to one with a user name or password in it,
+  // even if a response were ever malformed. The host is the bank's (or its
+  // provider's) challenge page, which differs from bank to bank, so it cannot
+  // be checked against a fixed list.
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") return null;
+  return parsed.toString();
 }
 
 // ─── Express app ────────────────────────────────────────────────────────
@@ -150,6 +165,26 @@ const AMOUNT_MINOR = 4999; // $49.99
 const CURRENCY = "USD";
 
 const app = express();
+
+// Security headers on every answer. The pages here run no script, load nothing
+// from another site, and must never be shown inside another site's frame: a
+// framed Pay button can be clicked by a buyer who cannot see it.
+//   form-action 'self' https:  the Pay form posts here, and /charge may answer
+//                              with a redirect to the bank's https challenge
+//                              page, which browsers check against this list.
+//   style-src 'unsafe-inline'  the one inline style on the page at /.
+// Referrer-Policy no-referrer: the return link carries the order id and the
+// payment provider's transaction id, so no page here passes its address on.
+app.use((_req: Request, res: Response, next) => {
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'",
+  );
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
 
 // Webhook signature verification is byte-for-byte over the RAW body, so mount
 // express.raw() ON THE WEBHOOK ROUTE ONLY, above the generic JSON parser. Every
@@ -178,8 +213,13 @@ interface Order {
   browserId: string;
   amount: number;
   currency: string;
-  /** "open" until a charge comes back, then the payment's own status. */
-  status: "open" | PaymentIntent["status"];
+  /**
+   * "open" until a charge comes back, then the payment's own status.
+   * "needs_review": a webhook said the payment succeeded, but its amount or
+   * currency did not match this order, or it could not be confirmed. A person
+   * checks it; nothing here moves it on.
+   */
+  status: "open" | "needs_review" | PaymentIntent["status"];
   /** The payment made for this order, once the API has answered. */
   intentId?: string;
   /**
@@ -243,19 +283,21 @@ function browserIdFor(req: Request, res: Response): string {
 }
 
 // Money is held or taken. A repeat /charge must not read like a new payment.
+// ⛔ `captured` is NOT here: it means the capture was sent and the processor
+// has not confirmed it. It can still fail. Only `succeeded` means money taken.
 function orderHoldsMoney(order: Order): boolean {
-  return order.status === "authorized" || order.status === "captured" || order.status === "succeeded";
+  return order.status === "authorized" || order.status === "succeeded";
 }
 
-// The statuses this sample acts on. Every other status a payment can have
-// (`processing` today, the card processor still deciding, and any status added
-// later) means the result is not known yet: never fulfil, charge again or
-// retry on it. Wait for the webhook, which moves the order on (moveOrder).
+// The statuses with a known result. Every other status a payment can have
+// (`captured` and `processing` today, and any status added later) means the
+// result is not known yet: never fulfil, charge again or retry on it. Wait for
+// the webhook, which moves the order on (moveOrder). `needs_review` waits for a
+// person.
 const KNOWN_ORDER_STATUSES: readonly string[] = [
   "open",
   "requires_action",
   "authorized",
-  "captured",
   "succeeded",
   "failed",
   "voided",
@@ -274,29 +316,58 @@ function mayCapture(order: Order): boolean {
   return order.status === "authorized" && order.captureUnknown !== true;
 }
 
-// Webhooks can arrive late and out of order, and a read can race a webhook, so a
-// late failure or hold never moves an order back from a state that holds or took
-// money. A released hold is the one exception: the money is free again, and an
-// order left at `authorized` would refuse every new /charge.
+// Webhooks can arrive late and out of order, and a read can race a webhook, so
+// an order only moves forward:
+//   succeeded     money taken. Final here (refunds and disputes are other events).
+//   needs_review  a person is checking it. Nothing here moves it.
+//   captured      the capture is pending at the processor. It ends in
+//                 `succeeded`, or in `failed` if the processor declines it.
+//   authorized    money held. A capture, or a released hold, moves it on. A
+//                 late failure does not: the hold is still there. A released
+//                 hold must move it, or the order would refuse every new /charge.
+// Every other status takes the payment's new status.
 function moveOrder(order: Order, status: PaymentIntent["status"]): void {
-  const holdReleased = order.status === "authorized" && (status === "voided" || status === "cancelled");
-  if (status === "succeeded" || status === "captured" || holdReleased || !orderHoldsMoney(order)) {
-    order.status = status;
+  switch (order.status) {
+    case "succeeded":
+    case "needs_review":
+      return;
+    case "captured":
+      if (status === "succeeded" || status === "failed") order.status = status;
+      return;
+    case "authorized":
+      if (status === "succeeded" || status === "captured" || status === "voided" || status === "cancelled") {
+        order.status = status;
+      }
+      return;
+    default:
+      order.status = status;
   }
 }
 
-// Apply a webhook to the order that made this payment.
-function updateOrderFromWebhook(
-  intentId: string | null,
-  status: "authorized" | "succeeded" | "failed",
-): Order | undefined {
+// The order this payment was made for, if this server made it.
+function orderForIntent(intentId: string | null): Order | undefined {
   if (intentId === null) return undefined;
   for (const order of orders.values()) {
-    if (order.intentId !== intentId) continue;
-    moveOrder(order, status);
-    return order;
+    if (order.intentId === intentId) return order;
   }
   return undefined;
+}
+
+// A payment's amount and currency are this order's own.
+function matchesOrder(order: Order, amount: number | null, currency: string | null): boolean {
+  return amount === order.amount && currency !== null && currency.toUpperCase() === order.currency;
+}
+
+// Hand the order to a person. A real app alerts its staff here.
+// ⛔ A paid order stays paid: a check that runs after another path already
+// confirmed the payment (a read that finishes late, say) logs, and changes nothing.
+function markForReview(order: Order, reason: string): void {
+  if (order.status === "succeeded") {
+    console.warn({ msg: "order_paid_review_skipped", orderId: order.id, intentId: order.intentId, reason });
+    return;
+  }
+  order.status = "needs_review";
+  console.error({ msg: "order_needs_review", orderId: order.id, intentId: order.intentId, reason });
 }
 
 // The one capture call. Every path uses it, so the key is always {order}:capture
@@ -324,7 +395,8 @@ async function sendCapture(order: Order, intentId: string): Promise<CaptureResul
     const captured = await vonpay.paymentIntents.capture(intentId, undefined, {
       idempotencyKey: `${order.id}:capture`,
     });
-    order.status = captured.status;
+    // Through moveOrder: a webhook may have moved the order on during the call.
+    moveOrder(order, captured.status);
     return captured;
   } catch (err) {
     logVonPayError("capture", err);
@@ -371,9 +443,10 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
   // environment, and whether the bank challenges is up to that environment —
   // use a card your provider's test environment challenges.
   const paymentMethodId = savedPaymentMethodId;
-  if (!paymentMethodId) {
+  const buyerId = savedCardBuyerId;
+  if (!paymentMethodId || !buyerId) {
     res.status(400).json({
-      error: "No saved card to charge. Set VON_PAY_PAYMENT_METHOD (and VON_PAY_BUYER_ID).",
+      error: "No saved card to charge. Set VON_PAY_PAYMENT_METHOD and VON_PAY_BUYER_ID.",
     });
     return;
   }
@@ -417,8 +490,9 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
     // ⛔ Send the buyer the card was saved for on every saved-card charge. The
     // API returns 404 payment_method_not_found when it does not match, which is
     // what stops a stored card being billed to the wrong customer. It only
-    // protects you when you send it (see the saved-cards-mit sample).
-    ...(savedCardBuyerId ? { buyerId: savedCardBuyerId } : {}),
+    // protects you when you send it (see the saved-cards-mit sample), so this
+    // route charges nothing without it.
+    buyerId,
     returnUrl: returnUrlFor(orderId),
     metadata: { order_id: orderId, sample: "payment-intents-3ds" },
   };
@@ -437,7 +511,9 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
-  order.status = intent.status;
+  // Through moveOrder: a repeat of this order replays the FIRST answer, and a
+  // webhook may have moved the order on since.
+  moveOrder(order, intent.status);
   order.intentId = intent.id;
 
   switch (intent.status) {
@@ -478,8 +554,15 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
         res.status(502).json({ error: "Authorized but capture failed" });
         return;
       }
+      if (captured.status !== "succeeded") {
+        // ⛔ `captured` is NOT money taken: the capture was sent and the
+        // processor has not confirmed it, and it can still fail. Wait for the
+        // webhook (payment_intent.succeeded or .failed). A repeat answers 409.
+        res.status(202).json({ outcome: "pending", intentId: captured.id, status: captured.status });
+        return;
+      }
       res.json({
-        outcome: "captured",
+        outcome: "succeeded",
         intentId: captured.id,
         status: captured.status,
         amount: captured.amount,
@@ -488,12 +571,11 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    case "succeeded":
-    case "captured": {
-      // Unexpected for a manual-capture create, but money was taken: report it
-      // as captured. A repeat of this order now answers 409.
+    case "succeeded": {
+      // Unexpected for a manual-capture create, but money was taken. A repeat
+      // of this order now answers 409.
       res.json({
-        outcome: "captured",
+        outcome: "succeeded",
         intentId: intent.id,
         status: intent.status,
       });
@@ -528,9 +610,10 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
 
     default: {
       // Never fulfil, charge again or retry on a status you do not recognise.
-      // Wait for the webhook. `processing` is the case today: the card
-      // processor is still deciding, so it is not failed. A repeat of this
-      // order answers 409 until the webhook moves it on.
+      // Wait for the webhook. Two cases today: `processing` (the card processor
+      // is still deciding, so it is not failed) and `captured` (a capture the
+      // processor has not confirmed yet). A repeat of this order answers 409
+      // until the webhook moves it on.
       res.status(202).json({
         outcome: "pending",
         intentId: intent.id,
@@ -551,13 +634,23 @@ app.post("/charge", async (req: Request, res: Response): Promise<void> => {
 // use the order's {order}:capture key, so together they make one capture, and
 // reloading this page makes none.
 //
+// ⛔ Only the browser that started the order captures, exactly as only it can
+// pay (see BROWSER_COOKIE). The order id is in this link, and the link can be
+// seen by others (a shared screen, a forwarded address, a log). Any other
+// browser only refreshes the order's status from the API; the webhook
+// captures. The bank sends the buyer back with a top-level GET, which carries
+// the sameSite "lax" cookie.
+//
 // ⛔ Do not fulfill from this handler. Fulfill on payment_intent.succeeded.
 // ⚠ A buyer who never comes back does not reach this code. Without the webhook,
 // that payment stays held until you find it some other way.
 app.get("/3ds/return", async (req: Request, res: Response): Promise<void> => {
   const requested = req.query[ORDER_PARAM];
   const order = typeof requested === "string" ? orders.get(requested) : undefined;
-  if (order?.intentId) await captureOnReturn(order, order.intentId);
+  if (order?.intentId) {
+    const sameBrowser = order.browserId === readBrowserId(req);
+    await refreshOnReturn(order, order.intentId, sameBrowser);
+  }
   res.type("html").send(
     [
       "<h1>Authentication complete</h1>",
@@ -572,8 +665,13 @@ app.get("/3ds/return", async (req: Request, res: Response): Promise<void> => {
 
 // The buyer sees the same page whatever happens here. A failed read or capture is
 // left for the webhook, or for a person, as the capture table in the README says.
-async function captureOnReturn(order: Order, intentId: string): Promise<void> {
-  if (order.status === "succeeded" || order.status === "captured" || order.captureUnknown === true) {
+async function refreshOnReturn(order: Order, intentId: string, mayStartCapture: boolean): Promise<void> {
+  if (
+    order.status === "succeeded" ||
+    order.status === "captured" ||
+    order.status === "needs_review" ||
+    order.captureUnknown === true
+  ) {
     return;
   }
 
@@ -586,9 +684,10 @@ async function captureOnReturn(order: Order, intentId: string): Promise<void> {
   }
   moveOrder(order, status);
 
-  // Capture only what the API says is held NOW. A webhook may have captured or
-  // marked the order during the read, and staff may have voided the hold.
-  if (status !== "authorized" || !mayCapture(order)) return;
+  // Capture only what the API says is held NOW, and only for the browser that
+  // started the order. A webhook may have captured or marked the order during
+  // the read, and staff may have voided the hold.
+  if (!mayStartCapture || status !== "authorized" || !mayCapture(order)) return;
   await captureOrder(order, intentId);
 }
 
@@ -602,7 +701,78 @@ async function captureOnReturn(order: Order, intentId: string): Promise<void> {
 // typed `WebhookEvent` union, which includes the `payment_intent.*` family:
 // discriminator `type`, body nested under `data`, decline reason at
 // `data.failure_reason`. Switching on `event.type` narrows `event.data`.
-app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
+//
+// ⛔ Answer fast. A delivery that gets no answer within 10 seconds counts as
+// failed and is sent again. So the handler records what the event says, answers
+// 200, and does anything that calls the API (a capture, a read) after the
+// answer has gone. A real app puts that work on a job queue.
+
+// Webhook event ids (`vp_evt_*`) already handled. A redelivery (after a timeout,
+// a 5xx, or a manual resend) carries the same id and is acknowledged with no
+// second action. Recorded only AFTER the handler ran, so a failed attempt is
+// handled again. A real app keeps these in a table with a UNIQUE event id; this
+// Set keeps the newest HANDLED_EVENT_CAP ids, so a flood of signed deliveries
+// cannot grow it without limit. ⚠️ A forgotten id reads as new again.
+const handledEventIds = new Set<string>();
+const HANDLED_EVENT_CAP = 10_000;
+
+function markEventHandled(eventId: string): void {
+  if (handledEventIds.has(eventId)) return;
+  if (handledEventIds.size >= HANDLED_EVENT_CAP) {
+    const oldest = handledEventIds.values().next().value;
+    if (oldest !== undefined) handledEventIds.delete(oldest);
+  }
+  handledEventIds.add(eventId);
+}
+
+// How the capture after payment_intent.authorized retries an answer that says
+// "not yet" (the same key each time, so the tries make one capture).
+const CAPTURE_TRIES = 3;
+const CAPTURE_RETRY_MS = 5_000;
+
+// Capture a held payment after the webhook has been answered.
+async function captureAfterHold(order: Order, intentId: string): Promise<void> {
+  let result: CaptureResult | "not_needed" = "not_needed";
+  for (let attempt = 1; attempt <= CAPTURE_TRIES; attempt++) {
+    // A late event or the buyer's return may have captured it meanwhile.
+    if (!mayCapture(order)) {
+      result = "not_needed";
+      break;
+    }
+    result = await captureOrder(order, intentId);
+    if (result !== "retry_later" || attempt === CAPTURE_TRIES) break;
+    await new Promise((resolve) => setTimeout(resolve, CAPTURE_RETRY_MS));
+  }
+  // "refused", "unknown" and a "retry_later" that never cleared leave the order
+  // at `authorized` for a person to check (the capture table in the README).
+  // A real app alerts its staff on them: they are logged as errors here, so an
+  // alert can key on them. ⛔ The webhook's event id is already marked handled
+  // (it was answered before this ran), so a redelivery does NOT retry this
+  // capture: a person, or your job queue's own retry, must.
+  const outcome = typeof result === "string" ? result : result.status;
+  const settled = outcome === "not_needed" || outcome === "captured" || outcome === "succeeded";
+  (settled ? console.log : console.error)({ route: "/webhooks", msg: "capture_job_done", orderId: order.id, outcome });
+}
+
+// payment_intent.succeeded with no amount or currency: read the payment, and
+// mark the order paid only when the API says it succeeded for this order's
+// amount and currency.
+async function confirmSucceeded(order: Order, intentId: string): Promise<void> {
+  try {
+    const read = await vonpay.paymentIntents.retrieve(intentId);
+    if (read.status === "succeeded" && matchesOrder(order, read.amount, read.currency)) {
+      moveOrder(order, "succeeded");
+      console.log({ route: "/webhooks", msg: "fulfill_order", orderId: order.id });
+    } else {
+      markForReview(order, `read_status_${read.status}_or_amount_mismatch`);
+    }
+  } catch (err) {
+    logVonPayError("webhook.retrieve", err);
+    markForReview(order, "read_failed");
+  }
+}
+
+app.post("/webhooks", (req: Request, res: Response): void => {
   const signature = req.headers["x-vonpay-signature"];
   if (typeof signature !== "string") {
     res.status(400).json({ error: "Missing x-vonpay-signature header" });
@@ -632,8 +802,18 @@ app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
+  // Dedupe on `event.id` (`vp_evt_*`), unique per outbound event. Answer 200,
+  // not 4xx: the delivery was accepted, it was simply handled already.
+  if (handledEventIds.has(event.id)) {
+    res.status(200).json({ received: true, deduped: true });
+    return;
+  }
+
+  // Work that calls the API, started after the 200 below has been sent.
+  let afterAnswer: (() => Promise<void>) | undefined;
+
   switch (event.type) {
-    case "payment_intent.succeeded":
+    case "payment_intent.succeeded": {
       // ⛔ A LATE payment that Von Payments already refunded in full: it
       // arrived after its checkout was closed as not paid, and the buyer got
       // the money back. Do NOT fulfil on it, and leave the order as it is.
@@ -647,22 +827,41 @@ app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
         break;
       }
       // 3DS passed (or no challenge was needed) and funds settled. THIS is the
-      // signal to fulfill — not the /3ds/return page. Look the order up by
-      // event.data.payment_intent_id (and dedupe on event.id) and mark it paid.
-      updateOrderFromWebhook(event.data.payment_intent_id, "succeeded");
-      console.log({
-        route: "/webhooks",
-        type: event.type,
-        eventId: event.id,
-        transactionId: event.data.transaction_id,
-        msg: "fulfill_order",
-      });
+      // signal to fulfill — not the /3ds/return page — and only for the amount
+      // and currency of the order this payment was made for.
+      const intentId = event.data.payment_intent_id;
+      const order = orderForIntent(intentId);
+      if (!order || intentId === null || order.status === "succeeded" || order.status === "needs_review") {
+        console.log({ route: "/webhooks", type: event.type, eventId: event.id, orderFound: order !== undefined });
+        break;
+      }
+      const { amount, currency } = event.data;
+      if (amount === null || currency === null) {
+        // The event does not say what was paid: read the payment first.
+        afterAnswer = () => confirmSucceeded(order, intentId);
+      } else if (matchesOrder(order, amount, currency)) {
+        moveOrder(order, "succeeded");
+        console.log({
+          route: "/webhooks",
+          type: event.type,
+          eventId: event.id,
+          transactionId: event.data.transaction_id,
+          orderId: order.id,
+          msg: "fulfill_order",
+        });
+      } else {
+        // Paid, but not this order's amount or currency. Do not fulfil.
+        markForReview(order, "amount_or_currency_mismatch");
+      }
       break;
+    }
     case "payment_intent.authorized": {
       // 3DS passed on a manual-capture payment. The money is held, not taken,
-      // and an unused hold lapses at the bank, so capture it here. The return
-      // page captures too, but the buyer's browser may never come back.
-      const order = updateOrderFromWebhook(event.data.payment_intent_id, "authorized");
+      // and an unused hold lapses at the bank, so capture it. The return page
+      // captures too, but the buyer's browser may never come back.
+      const intentId = event.data.payment_intent_id;
+      const order = orderForIntent(intentId);
+      if (order) moveOrder(order, "authorized");
       console.log({
         route: "/webhooks",
         type: event.type,
@@ -672,22 +871,15 @@ app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
       });
       // A redelivery or a late event finds the order already captured, or with
       // a capture nobody may repeat.
-      if (!order || !mayCapture(order)) break;
-
-      const captured = await captureOrder(order, event.data.payment_intent_id as string);
-      if (captured === "retry_later") {
-        // 5xx so the delivery comes back. The repeat sends the same key.
-        res.status(503).json({ error: "Capture not finished. Send this delivery again." });
-        return;
-      }
-      // "refused" and "unknown" are acknowledged: a repeat cannot help the first
-      // and is not safe for the second. The order stays `authorized` for a person
-      // to check. A real app alerts its staff here.
+      if (!order || intentId === null || !mayCapture(order)) break;
+      afterAnswer = () => captureAfterHold(order, intentId);
       break;
     }
-    case "payment_intent.failed":
-      // 3DS challenge rejected, or the charge declined. Do NOT fulfill.
-      updateOrderFromWebhook(event.data.payment_intent_id, "failed");
+    case "payment_intent.failed": {
+      // 3DS challenge rejected, the charge declined, or a pending capture
+      // declined by the processor. Do NOT fulfill.
+      const order = orderForIntent(event.data.payment_intent_id);
+      if (order) moveOrder(order, "failed");
       console.log({
         route: "/webhooks",
         type: event.type,
@@ -697,6 +889,7 @@ app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
         msg: "do_not_fulfill",
       });
       break;
+    }
     default:
       // Forward-compatible: ack unknown events so they aren't redelivered. New
       // event types can ship without an SDK bump — never 5xx one you don't know.
@@ -709,7 +902,16 @@ app.post("/webhooks", async (req: Request, res: Response): Promise<void> => {
       });
   }
 
+  // ⛔ Marked handled here, BEFORE the after-answer work runs. That is the price
+  // of answering fast: the 200 below tells Von Payments not to send this event
+  // again, so a redelivery could not retry a failed capture anyway. The capture
+  // job logs every outcome that needs a person (see captureAfterHold); in a
+  // real app that work goes on a job queue with its own retries.
+  markEventHandled(event.id);
   res.status(200).json({ received: true });
+  if (afterAnswer) {
+    afterAnswer().catch((err: unknown) => logVonPayError("webhook.after_answer", err));
+  }
 });
 
 // ─── Health + index ───────────────────────────────────────────────────────
@@ -753,8 +955,8 @@ app.get("/", (req, res) => {
       "</form>",
       "<p>POST /orders — start an order</p>",
       "<p>POST /charge — create intent for an order, redirect to 3DS on requires_action</p>",
-      "<p>GET  /3ds/return — issuer challenge return (captures a held payment, never fulfills)</p>",
-      "<p>POST /webhooks — verifies x-vonpay-signature, confirms terminal state</p>",
+      "<p>GET  /3ds/return — issuer challenge return (in the browser that started the order, captures a held payment; never fulfills)</p>",
+      "<p>POST /webhooks — verifies x-vonpay-signature, answers at once, confirms terminal state</p>",
     ].join("\n"),
   );
 });

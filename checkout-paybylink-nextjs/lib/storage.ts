@@ -1,9 +1,11 @@
 /**
  * - `paid`: one payment went through. A partial refund keeps this status and
- *   records `refundedAmount`.
+ *   records `refundedAmount`. ⛔ A paid link stays paid: another payment seen
+ *   for it later is kept in `otherPayments` and sets `needsReview`.
  * - `refunded`: that one payment has been refunded in full.
- * - `needs_review`: the events do not add up to one payment, so a person must
- *   look before you fulfil or refund (see `otherPayments` and `reviewNote`).
+ * - `needs_review`: a link nobody had paid got events that do not add up to
+ *   one payment as priced, so a person must look before you fulfil or refund
+ *   (see `otherPayments` and `reviewNote`).
  */
 export type LinkStatus = "pending" | "paid" | "failed" | "refunded" | "needs_review";
 
@@ -41,8 +43,14 @@ export interface PayLink {
   transactionId?: string;
   /** Refunded so far on `transactionId`, in minor units. */
   refundedAmount?: number;
-  /** Every other payment seen for this link. Any entry means `needs_review`. */
+  /** Every other payment seen for this link. Any entry means a person must look. */
   otherPayments?: OtherPayment[];
+  /**
+   * A person must look at this paid (or refunded) link: another payment, or a
+   * refund of one, was seen beside the payment that paid it. The status stays
+   * what that payment says; the list and detail pages show the flag.
+   */
+  needsReview?: boolean;
   /** Why the link needs review, when `otherPayments` alone does not say. */
   reviewNote?: string;
 }
@@ -53,7 +61,7 @@ export interface PayLink {
 // as separate modules) all see the same links; the confirm page depends on it.
 const holder = globalThis as typeof globalThis & {
   __vonpaySamplePayLinks?: Map<string, PayLink>;
-  __vonpaySamplePayLinkEvents?: Set<string>;
+  __vonpaySamplePayLinkWebhookEvents?: Map<string, EventState>;
 };
 const store = (holder.__vonpaySamplePayLinks ??= new Map<string, PayLink>());
 
@@ -99,35 +107,63 @@ export function hasRoomForLink(): boolean {
   return store.size < MAX_LINKS;
 }
 
-// Webhook event ids (`vp_evt_*`) already processed to completion. In
-// production keep these in a table with a UNIQUE index on the event id: this
-// Set forgets everything on restart and is not shared between instances. It
+/** Where a webhook event (`vp_evt_*`) stands: a delivery is handling it now, or it was handled. */
+export type EventState = "handling" | "handled";
+// Webhook event ids, claimed before they are handled. In production keep
+// these in a table with a UNIQUE index on the event id (see claimEvent): this
+// Map forgets everything on restart and is not shared between instances. It
 // keeps the newest HANDLED_EVENT_CAP ids, so a flood of signed deliveries
 // cannot grow it without limit.
 export const HANDLED_EVENT_CAP = 10_000;
-const handledEventIds = (holder.__vonpaySamplePayLinkEvents ??= new Set<string>());
+const webhookEvents = (holder.__vonpaySamplePayLinkWebhookEvents ??= new Map<string, EventState>());
 
-/** Peek: has this webhook event already been processed? Does not record. */
-export function eventAlreadyHandled(eventId: string): boolean {
-  return handledEventIds.has(eventId);
+/**
+ * Claim a webhook event BEFORE acting on it.
+ * - "claimed": this delivery now holds the event. Handle it, then call
+ *   `finishEvent`, or `releaseEvent` if the handler fails.
+ * - "handling": another delivery of the same event is being handled now.
+ * - "handled": the event was handled already.
+ *
+ * ⛔ Claim first. "Check, act, then record" lets a slow handler and a
+ * redelivery (sent because the first answer was slow) both pass the check and
+ * both act. In a database the claim is one insert into a table with a UNIQUE
+ * event id, as `handling`: a second insert of the same id fails.
+ */
+export function claimEvent(eventId: string): "claimed" | EventState {
+  const state = webhookEvents.get(eventId);
+  if (state !== undefined) return state;
+  if (webhookEvents.size >= HANDLED_EVENT_CAP) {
+    // Forget the oldest id (a Map iterates in insertion order). ⚠️ A forgotten
+    // id reads as new again if it is ever redelivered: one more reason to keep
+    // these in a database table in production.
+    const oldest = webhookEvents.keys().next().value;
+    if (oldest !== undefined) webhookEvents.delete(oldest);
+  }
+  webhookEvents.set(eventId, "handling");
+  return "claimed";
 }
 
 /**
- * Record a webhook event as processed. Call this only AFTER the handler has
- * finished without throwing. If it is recorded on arrival instead, a handler
- * that fails part-way leaves the event marked, and every redelivery (including
- * a manual resend) is dropped as a duplicate.
+ * Record a claimed event as handled. Call this only AFTER the handler has
+ * finished without throwing. If it were recorded as handled on arrival, a
+ * handler that fails part-way would leave it marked, and every redelivery
+ * (including a manual resend) would be dropped as a duplicate.
  */
-export function markEventHandled(eventId: string): void {
-  if (handledEventIds.has(eventId)) return;
-  if (handledEventIds.size >= HANDLED_EVENT_CAP) {
-    // Forget the oldest id (a Set iterates in insertion order). ⚠️ A forgotten
-    // id reads as new again if it is ever redelivered: one more reason to keep
-    // these in a database table in production.
-    const oldest = handledEventIds.values().next().value;
-    if (oldest !== undefined) handledEventIds.delete(oldest);
-  }
-  handledEventIds.add(eventId);
+export function finishEvent(eventId: string): void {
+  webhookEvents.set(eventId, "handled");
+}
+
+/**
+ * Give back the claim of an event whose handler failed, so its redelivery runs
+ * the handler again. A handled event stays handled.
+ */
+export function releaseEvent(eventId: string): void {
+  if (webhookEvents.get(eventId) === "handling") webhookEvents.delete(eventId);
+}
+
+/** Peek: was this webhook event handled to completion? Does not claim it. */
+export function eventAlreadyHandled(eventId: string): boolean {
+  return webhookEvents.get(eventId) === "handled";
 }
 
 export function saveLink(link: PayLink): void {
@@ -163,9 +199,20 @@ function copyOf(link: PayLink): PayLink {
   return { ...link, otherPayments: link.otherPayments?.map((p) => ({ ...p })) };
 }
 
-/** Puts the link in review for a payment that is not the one it already holds. */
+/**
+ * Hands a link to a person for a payment that is not the one it already holds.
+ * ⛔ A paid (or refunded) link keeps its status: the payment that paid it still
+ * stands, so the link is flagged (`needsReview`), never moved back. A link
+ * nobody had paid goes to `needs_review`.
+ */
+function flagForReview(link: PayLink): void {
+  if (link.status === "pending" || link.status === "failed") link.status = "needs_review";
+  else if (link.status === "paid" || link.status === "refunded") link.needsReview = true;
+}
+
+/** Records a payment that is not the one the link already holds, and flags the link for a person. */
 function addUnmatchedPayment(link: PayLink, transactionId: string | undefined, noIdNote: string): void {
-  link.status = "needs_review";
+  flagForReview(link);
   if (transactionId) {
     link.otherPayments = [...(link.otherPayments ?? []), { transactionId, refundedAmount: 0 }];
   } else {
@@ -173,12 +220,21 @@ function addUnmatchedPayment(link: PayLink, transactionId: string | undefined, n
   }
 }
 
-/** True when a reported payment matches the link's own amount and currency. */
-function paidAsPriced(link: PayLink, paid: { amount: number | null; currency: string | null }): boolean {
+/**
+ * Why a reported payment is not this link's payment as priced, or null when it
+ * is. An amount or currency nobody reported is not proof of a match: the
+ * webhook route reads the session when the event leaves one out, and what is
+ * still unknown after that goes to a person.
+ */
+function notAsPriced(link: PayLink, paid: { amount: number | null; currency: string | null }): string | null {
   // `typeof`, not `!== null`: an event from an older server can leave a field out.
-  if (typeof paid.amount === "number" && paid.amount !== link.amount) return false;
-  if (typeof paid.currency === "string" && paid.currency.toUpperCase() !== link.currency.toUpperCase()) return false;
-  return true;
+  if (typeof paid.amount !== "number" || typeof paid.currency !== "string") {
+    return "A payment was reported without its amount or currency; check it before you fulfil.";
+  }
+  if (paid.amount !== link.amount || paid.currency.toUpperCase() !== link.currency.toUpperCase()) {
+    return `A payment of ${paid.amount} ${paid.currency} (minor units) was reported; the link asks for ${link.amount} ${link.currency}.`;
+  }
+  return null;
 }
 
 /**
@@ -193,8 +249,20 @@ function paidAsPriced(link: PayLink, paid: { amount: number | null; currency: st
  * ⛔ A second success is not always a repeat. The same transaction id is the
  * same payment reported again: nothing changes. A different id is a SECOND
  * payment by this buyer (a payment form left open in another tab, say): the
- * link goes to `needs_review` with both ids kept. An event with no id cannot
- * be shown to be the same payment, so it goes to review too.
+ * link stays paid, keeps both ids and is flagged for a person (`needsReview`).
+ * An event with no id cannot be shown to be the same payment, so it is
+ * flagged too.
+ *
+ * This is the link's own claim on its payment, keyed on the LINK: only a
+ * pending or failed link moves to `paid`, so two events about one payment
+ * (two event ids, or two deliveries handled at once) cannot pay it twice. In a
+ * database make that move one conditional update (`... SET status = 'paid'
+ * WHERE id = $1 AND status IN ('pending', 'failed')`), and act on the payment
+ * only when it changed a row.
+ *
+ * `paid` is what the payment was for. Pass it with every success: a success
+ * without it, or without its amount or currency, goes to a person
+ * (`needs_review`, or flagged on a link already paid).
  */
 export function updateStatus(
   sessionId: string,
@@ -205,13 +273,21 @@ export function updateStatus(
   const link = getLinkBySessionId(sessionId);
   if (!link) return undefined;
 
-  // ⛔ A success for a different amount or currency than the link asked for is
-  // not this link's payment as priced: a person checks it before anything
-  // ships. An amount or currency the event did not report is not a mismatch.
-  if (status === "paid" && paid !== undefined && !paidAsPriced(link, paid)) {
+  const unpaidNow = link.status === "pending" || link.status === "failed";
+  // A repeat of a payment already recorded changes nothing, whatever figures it
+  // carries: checked first, so a redelivery can never move a paid link.
+  if (status === "paid" && !unpaidNow && isKnownPayment(link, transactionId)) return link;
+
+  // ⛔ A success for a different amount or currency than the link asked for,
+  // or one whose amount nobody can tell, is not this link's payment as
+  // priced: a person checks it before anything ships. On a link already paid
+  // it is a second payment, kept beside the first for a person to check: the
+  // link stays paid.
+  const mismatch = status === "paid" ? notAsPriced(link, paid ?? { amount: null, currency: null }) : null;
+  if (mismatch !== null) {
     const next = copyOf(link);
-    next.status = "needs_review";
-    next.reviewNote = `A payment of ${paid.amount} ${paid.currency} (minor units) was reported; the link asks for ${link.amount} ${link.currency}.`;
+    flagForReview(next);
+    next.reviewNote = mismatch;
     if (transactionId && !isKnownPayment(next, transactionId)) {
       if (next.transactionId === undefined) next.transactionId = transactionId;
       else next.otherPayments = [...(next.otherPayments ?? []), { transactionId, refundedAmount: 0 }];
@@ -285,7 +361,7 @@ export function recordRefund(sessionId: string, refund: RefundReport): PayLink |
 
   if (total === null) {
     // Neither amount is known. Do not guess: a person checks the payment.
-    next.status = "needs_review";
+    flagForReview(next);
     next.reviewNote = "A refund of an unknown amount was reported.";
   } else if (other) {
     other.refundedAmount = total;
@@ -295,6 +371,34 @@ export function recordRefund(sessionId: string, refund: RefundReport): PayLink |
       next.status = "refunded";
     }
   }
+  store.set(next.id, next);
+  return next;
+}
+
+/**
+ * Record a `charge.late_payment_kept`: late money whose automatic give-back
+ * failed for good, so it stays with you. No money moves on this event. A link
+ * still pending or failed was paid after all, late: it goes to `needs_review`,
+ * and a person decides to fulfil it or refund the payment. On a link that a
+ * different payment already paid, the kept payment is a second payment: the
+ * link stays paid, keeps both and is flagged for a person, as for a second
+ * success.
+ */
+export function recordLatePaymentKept(sessionId: string, transactionId: string | undefined): PayLink | undefined {
+  const link = getLinkBySessionId(sessionId);
+  if (!link) return undefined;
+  if (link.status === "pending" || link.status === "failed") {
+    const next = copyOf(link);
+    next.status = "needs_review";
+    next.reviewNote = "A late payment for this link was kept. Fulfil it or refund the payment.";
+    if (transactionId) next.transactionId = transactionId;
+    store.set(next.id, next);
+    return next;
+  }
+  if (isKnownPayment(link, transactionId)) return link;
+  const next = copyOf(link);
+  addUnmatchedPayment(next, transactionId, "A late payment was kept with no transaction id.");
+  next.reviewNote ??= "A late payment for this link was kept, beside the payment that paid it. Check for a double payment.";
   store.set(next.id, next);
   return next;
 }

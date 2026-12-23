@@ -72,6 +72,12 @@ export interface AppDeps {
 
 interface CheckoutRecord {
   sessionId: string;
+  /**
+   * YOUR customer reference, sent as `buyerId` on the session and on the
+   * charge. The card the browser saves on this session is saved for this
+   * customer, and the API refuses that card on a charge that names anyone else.
+   */
+  buyerId: string;
   /** When the session stops working. Absent means unknown. */
   expiresAt?: string;
   /** The payment intent this server created, once it has charged. */
@@ -192,6 +198,11 @@ export function createApp({
     res.setHeader("Content-Security-Policy", contentSecurityPolicy);
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    // The browser uses each file as the type the server names, never a guess.
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    // No camera, microphone or location for this page or its frames. Payment
+    // stays allowed: Apple Pay and Google Pay need it.
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     next();
   });
   app.use(express.json({ limit: "8kb" }));
@@ -294,13 +305,18 @@ export function createApp({
       return false;
     }
 
-    // Stand-in for YOUR order id. In a real app, create the order first and use its id.
+    // Stand-ins for YOUR order id and customer id. In a real app, create the
+    // order first and use its id, and use the signed-in customer's own id.
     const orderId = `order_${randomUUID()}`;
+    const buyerId = `cus_${randomUUID()}`;
     try {
       const session = await client.sessions.create(
         {
           amount: AMOUNT,
           currency: CURRENCY,
+          // The card saved on this session is saved for this customer, made on
+          // THIS server: never a value from the browser.
+          buyerId,
           // Tag the session so it's identifiable in your dashboard.
           metadata: { sample: "checkout-embedded", order_id: orderId },
         },
@@ -309,7 +325,7 @@ export function createApp({
       );
 
       const checkoutId = randomUUID();
-      checkouts.set(checkoutId, { sessionId: session.id, expiresAt: session.expiresAt });
+      checkouts.set(checkoutId, { sessionId: session.id, buyerId, expiresAt: session.expiresAt });
       // The cookie is the only thing that lets a browser charge THIS
       // checkout. httpOnly: page scripts cannot read it. sameSite "lax": a
       // cross-site POST to /api/charge does not carry it. secure: whenever
@@ -411,6 +427,11 @@ export function createApp({
           currency: CURRENCY,
           // captureMethod defaults to "automatic" (auth + capture in one call).
           paymentMethod: { id: token },
+          // ⛔ The token came from the browser. Name this checkout's customer
+          // on every charge of a saved card: the API refuses a card that was
+          // saved for a different customer (404 payment_method_not_found), so
+          // a token from another checkout cannot be charged here.
+          buyerId: checkout.buyerId,
           // Arms the server's double-charge guard: if this session already
           // charged the buyer when the form was submitted, this charge is
           // refused instead of billing the card twice. Send it only for this

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { VonPayCheckout } from "@vonpay/checkout-node";
-import { eventAlreadyHandled, getOrderBySession, markEventHandled } from "@/lib/orders";
+import { claimEvent, claimPaid, finishEvent, getOrderBySession, releaseEvent } from "@/lib/orders";
 
 const apiKey = process.env.VON_PAY_SECRET_KEY!;
-const vonpay = new VonPayCheckout(apiKey);
+// Shorter than the SDK's defaults (30 s a try, 2 retries): this client only
+// reads a session (see whatWasPaid), while the sender waits for an answer.
+const vonpay = new VonPayCheckout({ apiKey, timeout: 10_000, maxRetries: 1 });
 
 // The placeholder value .env.example ships with. It is not a secret.
 const PLACEHOLDER_WEBHOOK_SECRET = "whsec_your_endpoint_signing_secret";
@@ -95,11 +97,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ received: true });
   }
 
-  // Dedupe on `event.id` (`vp_evt_*`), unique per outbound event. A
-  // redelivery (after a timeout or a 5xx, or a manual resend) carries the same
-  // id: acknowledge it with 200 and do nothing else.
-  if (eventAlreadyHandled(event.id)) {
+  // Claim `event.id` (`vp_evt_*`, unique per outbound event) BEFORE acting
+  // on it. A redelivery (after a timeout or a 5xx, or a manual resend)
+  // carries the same id.
+  const claim = claimEvent(event.id);
+  if (claim === "handled") {
+    // Handled already: acknowledge it with 200 and do nothing else.
     return NextResponse.json({ received: true, deduped: true });
+  }
+  if (claim === "handling") {
+    // Another delivery of this event is being handled right now. 5xx, not
+    // 200: if that handling fails, this event must still be retried. The
+    // retry finds it handled (200) or free to run again.
+    return NextResponse.json({ error: "event_in_progress" }, { status: 503 });
   }
 
   // Branch on event type. `charge.succeeded` is the event that means the buyer
@@ -121,8 +131,9 @@ export async function POST(req: NextRequest) {
         // cannot make the order appear. ⚠ The buyer may have paid, so a person
         // checks it: `sessions.get(session_id)` returns the metadata you set
         // (`order_id`), then they fulfil or refund it.
-        const order = event.data.session_id ? getOrderBySession(event.data.session_id) : undefined;
-        if (!order) {
+        const sessionId = event.data.session_id;
+        const order = sessionId ? getOrderBySession(sessionId) : undefined;
+        if (!sessionId || !order) {
           console.warn(`Webhook ${event.type} ${event.id}: no order for this session; nothing fulfilled. Check this payment by hand.`);
           break;
         }
@@ -135,22 +146,36 @@ export async function POST(req: NextRequest) {
           break;
         }
         // ⛔ Check what was paid against the order before fulfilling. A
-        // payment for another amount or currency is not this order as priced:
-        // hold it for a person. A field the event leaves out is not a mismatch.
-        const { amount, currency } = event.data;
-        const amountDiffers = typeof amount === "number" && amount !== order.amount;
-        const currencyDiffers = typeof currency === "string" && currency.toUpperCase() !== order.currency;
-        if (amountDiffers || currencyDiffers) {
-          order.status = "needs_review";
-          console.error(`Order ${order.orderId}: paid ${amount} ${currency}, expected ${order.amount} ${order.currency}. Not fulfilled.`);
+        // payment for another amount or currency is not this order as priced,
+        // and a payment whose amount nobody can tell is not either: hold it
+        // for a person.
+        const { amount, currency } = await whatWasPaid(sessionId, event.data);
+        if (amount === null || currency === null) {
+          if (order.status === "pending" || order.status === "failed") order.status = "needs_review";
+          console.error(`Order ${order.orderId}: a payment arrived, and neither the event nor the session says its amount and currency. Not fulfilled.`);
           break;
         }
-        // Only from pending or failed: an order held for a person stays held.
-        if (order.status === "pending" || order.status === "failed") {
-          order.status = "paid";
-          // Replace this with your order-fulfillment logic (mark the order row
-          // paid, ship, send the receipt). Pass `event.data.transaction_id` to
-          // your fulfillment system but avoid logging it verbatim.
+        if (amount !== order.amount || currency.toUpperCase() !== order.currency) {
+          // ⛔ A paid order stays paid: a second payment for another amount is
+          // a possible double payment for a person to check, not a reason to
+          // undo the first one.
+          if (order.status === "pending" || order.status === "failed") {
+            order.status = "needs_review";
+            console.error(`Order ${order.orderId}: paid ${amount} ${currency}, expected ${order.amount} ${order.currency}. Not fulfilled.`);
+          } else {
+            console.warn(`Order ${order.orderId} is ${order.status}: another payment of ${amount} ${currency} arrived. Order unchanged; check for a double payment by hand.`);
+          }
+          break;
+        }
+        // Only the delivery that moves the order to paid fulfils it. Paid
+        // already, or held for a person: nothing to do.
+        if (claimPaid(order)) {
+          // Replace this with your order-fulfillment logic (ship, send the
+          // receipt), queued in the same transaction that marks the order
+          // paid. Pass `event.data.transaction_id` to your fulfillment system
+          // but avoid logging it verbatim.
+          // ⚠ If fulfilment fails after the order is marked paid, put the order back to
+          // pending (or failed) in the same transaction, so the redelivery fulfils it.
           console.log(`Order ${order.orderId} paid.`);
         }
         break;
@@ -164,18 +189,52 @@ export async function POST(req: NextRequest) {
         if (order?.status === "pending") order.status = "failed";
         break;
       }
+      case "charge.late_payment_kept": {
+        // Late money whose automatic give-back failed for good: it stays with
+        // you. No money moves on this event. An order still unpaid here was
+        // paid after all, late: hold it for a person, who fulfils it or
+        // refunds the payment.
+        const order = event.data.session_id ? getOrderBySession(event.data.session_id) : undefined;
+        if (order?.status === "pending" || order?.status === "failed") {
+          order.status = "needs_review";
+          console.warn(`Order ${order.orderId}: a late payment for it was kept. Held for a person: fulfil it or refund it.`);
+        }
+        break;
+      }
       default:
         // Unknown event type — accept the webhook (ack 200) but take no action.
         break;
     }
   } catch (err) {
-    // OUR handler failed (a database write, say). 500 so the sender retries;
-    // the event is not recorded, so the retry runs the handler again.
+    // OUR handler failed (a database write, or the session read, say). Give
+    // the claim back and answer 500, so the retry runs the handler again.
+    releaseEvent(event.id);
     console.error("Webhook handler failed:", err instanceof Error ? err.message : String(err));
     return NextResponse.json({ error: "Handler failed" }, { status: 500 });
   }
 
-  // Record the event only now, after it was processed without throwing.
-  markEventHandled(event.id);
+  // Record the event as handled only now, after it was processed without throwing.
+  finishEvent(event.id);
   return NextResponse.json({ received: true });
+}
+
+/**
+ * What a `charge.succeeded` paid. An event from an older server can leave
+ * `amount` or `currency` out; then read the session from the API, which says
+ * what it charges. A field neither one gives is null: the caller holds the
+ * order, never fulfils it. A read that fails throws, so the delivery is
+ * answered 500 and retried.
+ */
+async function whatWasPaid(
+  sessionId: string,
+  data: { amount: number | null; currency: string | null },
+): Promise<{ amount: number | null; currency: string | null }> {
+  let amount = typeof data.amount === "number" ? data.amount : null;
+  let currency = typeof data.currency === "string" ? data.currency : null;
+  if (amount === null || currency === null) {
+    const session = await vonpay.sessions.get(sessionId);
+    amount ??= typeof session.amount === "number" ? session.amount : null;
+    currency ??= typeof session.currency === "string" ? session.currency : null;
+  }
+  return { amount, currency };
 }

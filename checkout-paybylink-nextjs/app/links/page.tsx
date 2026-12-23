@@ -14,6 +14,7 @@ interface PayLink {
   createdAt: string;
   refundedAmount?: number;
   otherPayments?: OtherPayment[];
+  needsReview?: boolean;
   reviewNote?: string;
 }
 
@@ -138,6 +139,7 @@ export default function LinksDashboard() {
                     currency={link.currency}
                     refundedAmount={link.refundedAmount}
                     otherPayments={link.otherPayments}
+                    needsReview={link.needsReview}
                     reviewNote={link.reviewNote}
                   />
                 </td>

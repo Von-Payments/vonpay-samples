@@ -1,2 +1,2 @@
-vonpay-checkout>=4.7,<5
-python-dotenv>=1.0.0
+vonpay-checkout>=4.17,<5
+python-dotenv>=1.0.0,<2
