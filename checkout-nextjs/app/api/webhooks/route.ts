@@ -190,14 +190,20 @@ export async function POST(req: NextRequest) {
         break;
       }
       case "charge.late_payment_kept": {
-        // Late money whose automatic give-back failed for good: it stays with
-        // you. No money moves on this event. An order still unpaid here was
-        // paid after all, late: hold it for a person, who fulfils it or
-        // refunds the payment.
+        // Late money that you kept: its automatic give-back failed, and Von
+        // Payments recorded your decision to keep it. No money moves on this
+        // event. Record it as kept against the payment (`payment_intent_id`),
+        // for your books. An order still unpaid here was paid after all, late:
+        // hold it for a person, who checks it and fulfils it. ⛔ Do NOT refund
+        // it yourself, and do not treat it as a new sale. If you did not mean
+        // to keep it, contact Von Payments. A paid order stays paid.
+        // Finding the order by `session_id` is safe here: only a pending or
+        // failed order changes, and a paid one is left alone. The SDK keys
+        // this event by `payment_intent_id`.
         const order = event.data.session_id ? getOrderBySession(event.data.session_id) : undefined;
         if (order?.status === "pending" || order?.status === "failed") {
           order.status = "needs_review";
-          console.warn(`Order ${order.orderId}: a late payment for it was kept. Held for a person: fulfil it or refund it.`);
+          console.warn(`Order ${order.orderId}: a late payment for it was kept. Held for a person: record it and fulfil the order; do not refund it.`);
         }
         break;
       }

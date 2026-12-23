@@ -374,14 +374,20 @@ async function handle(vonpay: VonPayCheckout, tenant: Tenant, event: VerifiedEve
       break;
     }
     case "charge.late_payment_kept": {
-      // Late money whose automatic give-back failed for good: it stays with
-      // the tenant. No money moves on this event. An order still unpaid here
-      // was paid after all, late: hold it for a person, who fulfils it or
-      // refunds the payment. Same rule: only this tenant's own order.
+      // Late money that the tenant kept: its automatic give-back failed, and
+      // Von Payments recorded the tenant's decision to keep it. No money moves
+      // on this event. Record it as kept against the payment
+      // (`payment_intent_id`), for the tenant's books. An order still unpaid
+      // here was paid after all, late: hold it for a person, who checks it and
+      // fulfils it. ⛔ Do NOT refund it, and do not treat it as a new sale. If
+      // the tenant did not mean to keep it, the tenant contacts Von Payments.
+      // Same rule: only this tenant's own order. Finding it by `session_id` is
+      // safe here: only an unpaid or failed order changes, and a paid one is
+      // left alone. The SDK keys this event by `payment_intent_id`.
       const order = orderOfTenant(tenant.id, event.data.session_id);
       if (order !== undefined && (order.status === undefined || order.status === "failed")) {
         order.status = "needs_review";
-        console.warn(`[${tenant.name}] order ${order.orderId}: a late payment for it was kept; held for review`);
+        console.warn(`[${tenant.name}] order ${order.orderId}: a late payment for it was kept; held for review: record it and fulfil the order; do not refund it`);
       }
       break;
     }

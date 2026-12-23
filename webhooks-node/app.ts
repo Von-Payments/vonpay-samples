@@ -422,19 +422,23 @@ export function createApp({ vonpay, webhookSecret, fulfilOrder = logFulfilment }
         });
         break;
       case "charge.late_payment_kept":
-        // Late money whose automatic give-back failed for good: it stays with
-        // you (it closes the `refund.failed` named in `closes_event_id`). No
-        // money moved on this event. This sample keeps no order table, so a
-        // person must check it: find the order by `payment_intent_id`; one
-        // still unpaid was paid after all, late, so fulfil it or refund the
-        // payment. A paid order stays paid. Record it for your books.
+        // Late money that you kept: its automatic give-back failed, and Von
+        // Payments recorded your decision to keep it (it closes the
+        // `refund.failed` named in `closes_event_id`). No money moved on this
+        // event. Record it as kept against the payment (`payment_intent_id`),
+        // for your books. This sample keeps no order table, so a person must
+        // check it: find the order by `payment_intent_id`; one still unpaid
+        // was paid after all, late, so they fulfil it. ⛔ Do NOT refund it, and
+        // do not treat it as a new sale. If you did not mean to keep it,
+        // contact Von Payments. A paid order stays paid.
         console.warn({
           level: "warn",
           route: "/webhooks/vonpay",
           event: event.type,
           msg: "late_payment_kept_check_by_hand",
-          note: "A late payment for this order was kept. A person must check it: fulfil the order or refund the payment.",
+          note: "A late payment for this order was kept. A person must check it: record it against the payment and fulfil the order. Do not refund it.",
           merchantId: event.merchant_id,
+          paymentIntentId: event.data.payment_intent_id,
           amount: event.data.amount,
           currency: event.data.currency,
           reason: event.data.reason,

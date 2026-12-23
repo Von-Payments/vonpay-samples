@@ -410,14 +410,20 @@ def webhooks() -> ResponseReturnValue:
             if order is not None and order["status"] == "pending":
                 order["status"] = "failed"
         elif event.type == "charge.late_payment_kept":
-            # Late money whose automatic give-back failed for good: it stays
-            # with you. No money moves on this event. An order still unpaid here
-            # was paid after all, late: hold it for a person, who fulfils it or
-            # refunds the payment. A paid order stays paid.
+            # Late money that you kept: its automatic give-back failed, and Von
+            # Payments recorded your decision to keep it. No money moves on this
+            # event. Record it as kept against the payment (`payment_intent_id`),
+            # for your books. An order still unpaid here was paid after all,
+            # late: hold it for a person, who checks it and fulfils it. ⛔ Do NOT
+            # refund it yourself, and do not treat it as a new sale. If you did
+            # not mean to keep it, contact Von Payments. A paid order stays paid.
+            # Finding the order by `session_id` is safe here: only a pending or
+            # failed order changes, and a paid one is left alone. The SDK keys
+            # this event by `payment_intent_id`.
             if order is not None and order["status"] in ("pending", "failed"):
                 order["status"] = "needs_review"
                 app.logger.warning(
-                    "Order %s: a late payment for it was kept. Held for a person: fulfil it or refund it.",
+                    "Order %s: a late payment for it was kept. Held for a person: record it and fulfil the order; do not refund it.",
                     order["order_id"],
                 )
         # Unknown event types — accept the webhook (ack 200) but take no action.

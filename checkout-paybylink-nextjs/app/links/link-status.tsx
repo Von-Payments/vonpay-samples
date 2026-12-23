@@ -56,8 +56,8 @@ export function PaymentNotes({
       )}
       {(status === "needs_review" || needsReview === true) && (
         <p style={{ margin: "4px 0" }}>
-          Check this link in your dashboard before you fulfil or refund. Do not ask the buyer to
-          pay again.
+          Check this link in your dashboard and read the note below before you act. Do not ask the
+          buyer to pay again.
         </p>
       )}
       {reviewNote && <p style={{ margin: "4px 0" }}>{reviewNote}</p>}

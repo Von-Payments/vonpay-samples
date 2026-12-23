@@ -4,8 +4,8 @@
  *   for it later is kept in `otherPayments` and sets `needsReview`.
  * - `refunded`: that one payment has been refunded in full.
  * - `needs_review`: a link nobody had paid got events that do not add up to
- *   one payment as priced, so a person must look before you fulfil or refund
- *   (see `otherPayments` and `reviewNote`).
+ *   one payment as priced, so a person must look before acting on it: read
+ *   `reviewNote` and `otherPayments` first.
  */
 export type LinkStatus = "pending" | "paid" | "failed" | "refunded" | "needs_review";
 
@@ -41,6 +41,8 @@ export interface PayLink {
   seenPaid?: boolean;
   /** The payment that paid this link. */
   transactionId?: string;
+  /** The payment intent (`vpi_*`) of a kept late payment that paid this link. `charge.late_payment_kept` is keyed by it. */
+  paymentIntentId?: string;
   /** Refunded so far on `transactionId`, in minor units. */
   refundedAmount?: number;
   /** Every other payment seen for this link. Any entry means a person must look. */
@@ -376,29 +378,44 @@ export function recordRefund(sessionId: string, refund: RefundReport): PayLink |
 }
 
 /**
- * Record a `charge.late_payment_kept`: late money whose automatic give-back
- * failed for good, so it stays with you. No money moves on this event. A link
- * still pending or failed was paid after all, late: it goes to `needs_review`,
- * and a person decides to fulfil it or refund the payment. On a link that a
- * different payment already paid, the kept payment is a second payment: the
- * link stays paid, keeps both and is flagged for a person, as for a second
- * success.
+ * Record a `charge.late_payment_kept`: late money that you kept. Its automatic
+ * give-back failed, and Von Payments recorded your decision to keep it. No
+ * money moves on this event. The money is recorded as kept against the
+ * payment (`paymentIntentId`, the event's `payment_intent_id`). A link still
+ * pending or failed was paid after all, late: it goes to `needs_review`, and a
+ * person checks it and fulfils it. ⛔ Do NOT refund it yourself, and do not
+ * treat it as a new sale. If you did not mean to keep it, contact Von
+ * Payments. On a link that a different payment already paid, the link stays
+ * paid: the kept payment is listed under it and flagged for a person, with
+ * the same rule (record it, do not refund it).
+ *
+ * Finding the link by `sessionId` is safe: only a pending or failed link
+ * changes status, and a paid one keeps its status. The SDK keys this event by
+ * `payment_intent_id`.
  */
-export function recordLatePaymentKept(sessionId: string, transactionId: string | undefined): PayLink | undefined {
+export function recordLatePaymentKept(
+  sessionId: string,
+  transactionId: string | undefined,
+  paymentIntentId?: string,
+): PayLink | undefined {
   const link = getLinkBySessionId(sessionId);
   if (!link) return undefined;
   if (link.status === "pending" || link.status === "failed") {
     const next = copyOf(link);
     next.status = "needs_review";
-    next.reviewNote = "A late payment for this link was kept. Fulfil it or refund the payment.";
+    next.reviewNote =
+      "A late payment for this link was kept. Record it against the payment and fulfil the order. Do not refund it.";
     if (transactionId) next.transactionId = transactionId;
+    if (paymentIntentId) next.paymentIntentId = paymentIntentId;
     store.set(next.id, next);
     return next;
   }
   if (isKnownPayment(link, transactionId)) return link;
   const next = copyOf(link);
   addUnmatchedPayment(next, transactionId, "A late payment was kept with no transaction id.");
-  next.reviewNote ??= "A late payment for this link was kept, beside the payment that paid it. Check for a double payment.";
+  const kept =
+    "A late payment for this link was kept, beside the payment that paid it. Record it against its payment. Do not refund it.";
+  next.reviewNote = next.reviewNote ? `${next.reviewNote} ${kept}` : kept;
   store.set(next.id, next);
   return next;
 }

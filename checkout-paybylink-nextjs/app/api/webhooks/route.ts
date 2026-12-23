@@ -191,13 +191,19 @@ async function handle(event: VerifiedEvent): Promise<void> {
     );
   }
 
-  // Late money whose automatic give-back failed for good: it stays with you.
-  // No money moves on this event. A link still unpaid goes to a person, who
-  // fulfils it or refunds the payment. A paid link stays paid, flagged.
+  // Late money that you kept: its automatic give-back failed, and Von Payments
+  // recorded your decision to keep it. No money moves on this event. A link
+  // still unpaid goes to a person, who checks it and fulfils it. ⛔ Do NOT
+  // refund it yourself; if you did not mean to keep it, contact Von Payments.
+  // A paid link stays paid, flagged.
   if (event.type === "charge.late_payment_kept" && event.data.session_id) {
+    // Found by session id: safe, because only a pending or failed link
+    // changes status. The payment intent id is recorded on the link, because
+    // the SDK keys this event by it.
     const updated = recordLatePaymentKept(
       event.data.session_id,
       event.data.vp_tx_id ?? event.data.transaction_id ?? undefined,
+      event.data.payment_intent_id ?? undefined,
     );
     console.log(
       `webhook ${event.type} →`,
