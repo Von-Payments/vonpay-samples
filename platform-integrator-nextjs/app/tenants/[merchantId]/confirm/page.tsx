@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { VonPayCheckout } from "@vonpay/checkout-node";
 import { getTenant, getTenantCredentials } from "@/lib/tenants";
+import { appUrl } from "@/lib/app-url";
 import { readOnce } from "@/lib/confirm-cache";
 import { getOrderBySession } from "@/lib/orders";
 import { formatMinorAmount } from "@/lib/money";
@@ -37,7 +38,7 @@ export default async function ConfirmPage({ params, searchParams }: Props) {
     return <NotMatched tenantId={merchantId} tenantName={tenant.name} />;
   }
 
-  const baseUrl = process.env.BASE_URL ?? "http://localhost:3000";
+  const baseUrl = appUrl();
   // Only the API key is needed here: the confirm page does not verify the
   // return signature (see the note at `confirmReturn` below).
   const { vpSk } = getTenantCredentials(merchantId);

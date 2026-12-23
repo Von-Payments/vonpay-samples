@@ -36,14 +36,16 @@ const statusEl = document.getElementById("status");
 const payButton = document.getElementById("pay");
 const form = document.getElementById("checkout-form");
 
-function showStatus(kind, html) {
+// Plain text only: messages carry text from the SDK, the API and this server,
+// so they are set with textContent and never read as HTML.
+function showStatus(kind, text) {
   statusEl.className = `status show ${kind}`;
-  statusEl.innerHTML = html;
+  statusEl.textContent = text;
 }
 
 function clearStatus() {
   statusEl.className = "status";
-  statusEl.innerHTML = "";
+  statusEl.textContent = "";
 }
 
 async function main() {
@@ -65,7 +67,7 @@ async function main() {
     if (!res.ok) throw new Error(`/api/config returned ${res.status}`);
     config = await res.json();
   } catch (err) {
-    showStatus("error", `Could not load checkout config: ${escapeHtml(String(err))}`);
+    showStatus("error", `Could not load checkout config: ${String(err)}`);
     return;
   }
 
@@ -79,7 +81,7 @@ async function main() {
     }
     sessionId = body.session_id;
   } catch (err) {
-    showStatus("error", `Could not create a session: ${escapeHtml(String(err))}`);
+    showStatus("error", `Could not create a session: ${String(err)}`);
     return;
   }
 
@@ -92,7 +94,7 @@ async function main() {
   try {
     await vora.sessions.retrieve(sessionId);
   } catch (err) {
-    showStatus("error", `Could not load the session: ${escapeHtml(readError(err))}`);
+    showStatus("error", `Could not load the session: ${readError(err)}`);
     return;
   }
 
@@ -111,7 +113,7 @@ async function main() {
   try {
     card.mount("#card-element");
   } catch (err) {
-    showStatus("error", `Could not mount the card field: ${escapeHtml(readError(err))}`);
+    showStatus("error", `Could not mount the card field: ${readError(err)}`);
     return;
   }
 
@@ -174,7 +176,7 @@ async function main() {
       const finished = result.error.code === "frame_payment_declined" && result.error.retryable === false;
       showStatus(
         "error",
-        `Payment failed (${escapeHtml(result.error.code)}): ${escapeHtml(result.error.message)}${finished ? " This checkout cannot take another payment." : ""}`,
+        `Payment failed (${result.error.code}): ${result.error.message}${finished ? " This checkout cannot take another payment." : ""}`,
       );
       if (finished) {
         // A decline that ended the session: the SDK refuses a resubmit, so do
@@ -192,7 +194,7 @@ async function main() {
       // /api/charge — that would charge them a second time.
       showStatus(
         "pending",
-        `Charge submitted${result.last4 ? ` on ${escapeHtml(brandLine(result))}` : ""}. The card was charged during submit; confirm settlement via the webhook before fulfilling the order.`,
+        `Charge submitted${result.last4 ? ` on ${brandLine(result)}` : ""}. The card was charged during submit; confirm settlement via the webhook before fulfilling the order.`,
       );
       lockPay("Submitted");
       return;
@@ -229,7 +231,7 @@ async function main() {
       // no notice. Any token here was used in the hold.
       showStatus(
         "success",
-        `Payment authorized${result.last4 ? ` on ${escapeHtml(brandLine(result))}` : ""} and held${result.paymentIntentId ? ` (payment intent <code>${escapeHtml(result.paymentIntentId)}</code>)` : ""}. Nothing is taken until the shop captures it.`,
+        `Payment authorized${result.last4 ? ` on ${brandLine(result)}` : ""} and held${result.paymentIntentId ? ` (payment intent ${result.paymentIntentId})` : ""}. Nothing is taken until the shop captures it.`,
       );
       lockPay("Authorized");
       return;
@@ -290,14 +292,14 @@ async function main() {
           // (POST /api/capture).
           showStatus(
             "success",
-            `Payment authorized on ${escapeHtml(brandLine(result))} and held (payment intent <code>${escapeHtml(body.intent_id)}</code>). Nothing is taken until the shop captures it.`,
+            `Payment authorized on ${brandLine(result)} and held (payment intent ${body.intent_id}). Nothing is taken until the shop captures it.`,
           );
           lockPay("Authorized");
           return;
         }
         showStatus(
           body.outcome === "paid" ? "success" : "pending",
-          `Payment on ${escapeHtml(brandLine(result))}: <strong>${escapeHtml(body.outcome)}</strong> (payment intent <code>${escapeHtml(body.intent_id)}</code>).<br />Confirm settlement via the webhook before fulfilling the order.`,
+          `Payment on ${brandLine(result)}: ${body.outcome} (payment intent ${body.intent_id}).\nConfirm settlement via the webhook before fulfilling the order.`,
         );
         lockPay("Submitted");
       } catch (err) {
@@ -413,15 +415,6 @@ function formatAmount(minor, currency) {
     minimumFractionDigits: exponent,
     maximumFractionDigits: exponent,
   }).format(minor / 10 ** exponent);
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 main();

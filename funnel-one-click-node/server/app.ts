@@ -18,12 +18,16 @@
  *   shopper reads the terms at the button, presses it
  *   collection.submit()  → { token }         (card saved with the shopper's
  *                                            agreement: setupForFutureUse)
- *   POST /api/charge { token } ───────────►  records the consent, then
+ *   POST /api/charge { token } ───────────►  checks the card is on this
+ *                                            customer's list, records the
+ *                                            consent, then
  *                                            paymentIntents.create(...) and
  *                                            reads the saved card back
- *               ◄───────  { outcome, add_on_offer }
+ *               ◄───────  { outcome, add_on_offer (with a one-time offer_token) }
  *   the shopper accepts the add-on on the next screen (often ~80 s later)
- *   POST /api/add-on  ────────────────────►  paymentIntents.create(...) on the
+ *   POST /api/add-on { offer_token } ─────►  spends the token, records the
+ *                                            add-on's consent, then
+ *                                            paymentIntents.create(...) on the
  *                                            SAME saved card, buyer present,
  *                                            no `mit` block
  *   back from a 3-D Secure page → GET /api/outcome (the server's own read)
@@ -33,7 +37,7 @@
  * from this server's record.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
 import {
   VonPayError,
@@ -104,8 +108,24 @@ export function termsVersion(terms: string): string {
   return createHash("sha256").update(terms, "utf8").digest("hex").slice(0, 16);
 }
 
-/** The consent record written when the shopper's order reaches this server. */
+/**
+ * The words shown at the add-on button. Built here, from the offer, so the
+ * words, the record and the charge cannot disagree. ⛔ EXAMPLE TEXT, like
+ * DEFAULT_TERMS: replace it with your offer's real wording.
+ */
+export function addOnTermsFor(name: string, amountMinor: number): string {
+  return `Add ${name} for ${formatPrice(amountMinor)}, charged now to the card you just used. One click, nothing to type.`;
+}
+export const ADD_ON_TERMS = addOnTermsFor(ADD_ON_OFFER.name, ADD_ON_OFFER.amountMinor);
+
+/**
+ * The consent record written when a charge request reaches this server, one
+ * per purchase decision: `step: "main"` for the order, `step: "add_on"` for
+ * each add-on the shopper accepts.
+ */
 export interface ConsentRecord {
+  /** Which purchase decision this records. */
+  step: "main" | "add_on";
   orderId: string;
   buyerId: string;
   sessionId: string;
@@ -116,6 +136,11 @@ export interface ConsentRecord {
   chargeRequestedAt: string;
   /** When the page says the button was pressed (the browser's clock: as reported, not proof). */
   pressedAtReported: string | null;
+  /** The add-on only: the offer, the price charged, and when this server showed the offer (server clock). */
+  offerId?: string;
+  amountMinor?: number;
+  currency?: string;
+  offerShownAt?: string;
 }
 
 /** The parts of the SDK client these routes use. */
@@ -140,8 +165,9 @@ export interface AppDeps {
   terms?: string;
   /**
    * ⛔ YOUR HOOK: write the consent record to your own database. Called on
-   * /api/charge BEFORE the charge; if it throws, nothing is charged (no
-   * record, no charge). The default only logs, which is not a record.
+   * /api/charge and on /api/add-on BEFORE the charge; if it throws, nothing is
+   * charged (no record, no charge). The default only logs, which is not a
+   * record.
    */
   persistConsentRecord?: (record: ConsentRecord) => Promise<void> | void;
   /**
@@ -173,6 +199,7 @@ const COOKIE = "funnel_order";
 function logConsentRecord(record: ConsentRecord): void {
   // eslint-disable-next-line no-console
   console.log("[funnel-one-click] consent record (replace persistConsentRecord with a database write)", {
+    step: record.step,
     orderId: record.orderId,
     termsVersion: record.termsVersion,
     chargeRequestedAt: record.chargeRequestedAt,
@@ -214,6 +241,11 @@ interface OrderRecord {
   chargeRequestedAt?: string;
   /** The saved card (`vp_pmt_*`), once the main charge used it. */
   tokenId?: string;
+  /**
+   * The add-on offer this server showed and has not seen used yet: a one-time
+   * token, sent to the page with the offer and spent by the add-on request.
+   */
+  addOnShown?: { token: string; shownAt: string };
   /**
    * What the checkout recorded on the saved card (`setupForFutureUse`).
    * Undefined = not read yet, or the read failed (read again next time).
@@ -358,6 +390,11 @@ export function createApp({
     res.setHeader("Content-Security-Policy", contentSecurityPolicy);
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    // The browser uses each file as the type the server names, never a guess.
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    // No camera, microphone or location for this page or its frames. Payment
+    // stays allowed: Apple Pay and Google Pay need it.
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     next();
   });
   app.use(express.json({ limit: "8kb" }));
@@ -460,6 +497,22 @@ export function createApp({
   }
 
   /**
+   * This customer's saved card with this id, or undefined when it is not on
+   * the customer's list. Read with the secret key; throws when the read fails.
+   */
+  async function findSavedCard(c: CheckoutClient, buyerId: string, tokenId: string) {
+    let startingAfter: string | undefined;
+    // A customer made for this order has one card or a few; stop after 10 pages.
+    for (let page = 0; page < 10; page++) {
+      const list = await c.paymentMethods.list({ buyerId, limit: 100, ...(startingAfter ? { startingAfter } : {}) });
+      const card = list.data.find((pm) => pm.id === tokenId);
+      if (card !== undefined || !list.hasMore || list.nextCursor === null) return card;
+      startingAfter = list.nextCursor;
+    }
+    return undefined;
+  }
+
+  /**
    * What the checkout recorded on the saved card. Read on the SERVER, never
    * taken from the browser: it decides whether the add-on can be offered.
    * Only a definite answer is kept; a failed read is tried again next time.
@@ -467,8 +520,7 @@ export function createApp({
   async function readSavedFor(order: OrderRecord): Promise<void> {
     if (client === null || order.tokenId === undefined) return;
     try {
-      const list = await client.paymentMethods.list({ buyerId: order.buyerId, limit: 100 });
-      const v = list.data.find((pm) => pm.id === order.tokenId)?.setupForFutureUse;
+      const v = (await findSavedCard(client, order.buyerId, order.tokenId))?.setupForFutureUse;
       order.savedFor = v === "off_session" || v === "on_session" ? v : null;
     } catch (err) {
       // Unknown is not "saved": offer no add-on now, ask again on the next read.
@@ -477,19 +529,42 @@ export function createApp({
     }
   }
 
+  /**
+   * The add-on offer for the page, or null. Call it only where the main
+   * payment reads as paid. The add-on is offered only when the card is saved
+   * for reuse: a card saved for no reuse cannot be charged a second time.
+   *
+   * Each offer carries a one-time `offer_token`: the add-on request must send
+   * it back, and spends it. So an add-on charge always answers an offer this
+   * server showed, and one shown offer buys at most once. The same token is
+   * handed back until it is spent; a new one only after that.
+   */
   function addOnOffer(order: OrderRecord) {
-    // The add-on is offered only when the main payment is paid and the card is
-    // saved for reuse. A card saved for no reuse cannot be charged a second time.
-    return order.savedFor === "off_session" || order.savedFor === "on_session"
-      ? {
-          id: ADD_ON_OFFER.id,
-          name: ADD_ON_OFFER.name,
-          amount_minor: ADD_ON_OFFER.amountMinor,
-          currency: CURRENCY,
-          // Formatted here, with the API's own decimals (see formatPrice).
-          display_price: formatPrice(ADD_ON_OFFER.amountMinor),
-        }
-      : null;
+    if (order.savedFor !== "off_session" && order.savedFor !== "on_session") return null;
+    order.addOnShown ??= { token: randomBytes(32).toString("hex"), shownAt: new Date().toISOString() };
+    return {
+      id: ADD_ON_OFFER.id,
+      name: ADD_ON_OFFER.name,
+      amount_minor: ADD_ON_OFFER.amountMinor,
+      currency: CURRENCY,
+      // Formatted here, with the API's own decimals (see formatPrice).
+      display_price: formatPrice(ADD_ON_OFFER.amountMinor),
+      // The words shown at the add-on button, recorded with the charge.
+      terms: ADD_ON_TERMS,
+      offer_token: order.addOnShown.token,
+    };
+  }
+
+  /**
+   * Spend the order's add-on offer token. Answers when the offer was shown, for
+   * the token this server showed and only once; undefined for anything else.
+   */
+  function spendOfferToken(order: OrderRecord, given: unknown): { shownAt: string } | undefined {
+    const shown = order.addOnShown;
+    if (shown === undefined || typeof given !== "string" || given.length !== shown.token.length) return undefined;
+    if (!timingSafeEqual(Buffer.from(given), Buffer.from(shown.token))) return undefined;
+    order.addOnShown = undefined;
+    return { shownAt: shown.shownAt };
   }
 
   app.get("/api/healthz", (_req, res) => {
@@ -571,12 +646,34 @@ export function createApp({
     if (typeof token !== "string" || !TOKEN_SHAPE.test(token)) {
       return res.status(400).json({ error: "token is required: pass the vp_pmt_* that submit() returned." });
     }
+    // ⛔ The token came from the browser. Charge it only when it is a card
+    // saved for THIS order's customer: a token from another order, another
+    // customer or another site is refused here. (`buyerId` on the charge
+    // already refuses a card saved for another customer; a card saved with no
+    // customer is accepted by any charge, so this server checks the list.)
+    try {
+      if ((await findSavedCard(client, order.buyerId, token)) === undefined) {
+        return res.status(400).json({
+          error: "This card was not saved for this order. Enter the card again.",
+          code: "funnel_card_not_saved_for_order",
+        });
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[funnel-one-click] saved-card check failed", err instanceof VonPayError ? err.code : String(err));
+      return res.status(502).json({
+        error: "The card could not be checked. Nothing was charged. Please try again.",
+        code: "funnel_card_unchecked",
+        outcome_unknown: false,
+      });
+    }
     const pressed: unknown = req.body?.pressed_at;
     order.chargeRequestedAt ??= new Date().toISOString();
     // No record, no charge: the record is your evidence of what the shopper agreed to.
     order.recordingConsent = true;
     try {
       await persistConsentRecord({
+        step: "main",
         orderId: order.orderId,
         buyerId: order.buyerId,
         sessionId: order.sessionId,
@@ -632,7 +729,12 @@ export function createApp({
    * page. No `mit` block: the shopper is present and pressed the button, so
    * this is not a merchant-initiated charge.
    *
-   * ⚠ Any script running on the page can call this route; see the README
+   * The request must send back the offer's one-time `offer_token`, and the
+   * consent record for the add-on (offer, price, words shown) is written
+   * BEFORE the charge, as for the main order.
+   *
+   * ⚠ The token proves this server showed the offer, not that a person
+   * pressed the button: a script on the page can read it too. See the README
    * ("Who can press the add-on button?").
    */
   app.post("/api/add-on", async (req: Request, res: Response) => {
@@ -657,6 +759,49 @@ export function createApp({
         error: "This card was not saved for reuse, so the add-on needs the card again.",
         code: "funnel_card_not_reusable",
       });
+    }
+    // A press while the add-on is being charged, or after its answer was lost:
+    // refused here, before the offer token is spent (chargeOnce says the same).
+    if (order.addOn.charging === true || order.addOn.unresolved === true) {
+      return res.status(409).json({
+        error: "A payment for this step is in progress or its result is not known yet.",
+        code: "funnel_charge_unresolved",
+        outcome_unknown: true,
+      });
+    }
+    // ⛔ One shown offer, one purchase decision: spend the token now, before
+    // any await, so a second request with the same token is refused.
+    const shown = spendOfferToken(order, req.body?.offer_token);
+    if (shown === undefined) {
+      return res.status(409).json({
+        error: "This offer was not shown on this page, or it was already used. Reload the page.",
+        code: "funnel_offer_not_shown",
+      });
+    }
+    const pressed: unknown = req.body?.pressed_at;
+    // No record, no charge, for the add-on too.
+    order.recordingConsent = true;
+    try {
+      await persistConsentRecord({
+        step: "add_on",
+        orderId: order.orderId,
+        buyerId: order.buyerId,
+        sessionId: order.sessionId,
+        termsShown: ADD_ON_TERMS,
+        termsVersion: termsVersion(ADD_ON_TERMS),
+        chargeRequestedAt: new Date().toISOString(),
+        pressedAtReported: typeof pressed === "string" && ISO_TIME.test(pressed) ? pressed : null,
+        offerId: ADD_ON_OFFER.id,
+        amountMinor: ADD_ON_OFFER.amountMinor,
+        currency: CURRENCY,
+        offerShownAt: shown.shownAt,
+      });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[funnel-one-click] add-on consent record failed", err instanceof Error ? err.message : String(err));
+      return res.status(500).json({ error: "The add-on could not be recorded. Nothing was charged.", code: "funnel_consent_not_recorded" });
+    } finally {
+      order.recordingConsent = false;
     }
     const tokenId = order.tokenId;
     await chargeOnce(res, order.addOn, "add-on charge", () =>
@@ -699,11 +844,14 @@ export function createApp({
       };
       const main = await read(order.main);
       if (main.outcome === "paid" && order.savedFor === undefined) await readSavedFor(order);
+      const addOn = await read(order.addOn);
+      // Offered again only while the add-on is not charged: not yet, or declined.
+      const offerOpen = main.outcome === "paid" && (addOn.outcome === "not_paid" || addOn.outcome === "failed");
       return res.json({
         order_id: order.orderId,
         main,
-        add_on: await read(order.addOn),
-        add_on_offer: main.outcome === "paid" ? addOnOffer(order) : null,
+        add_on: addOn,
+        add_on_offer: offerOpen ? addOnOffer(order) : null,
       });
     } catch (err) {
       return sendError(res, "outcome read failed", err);

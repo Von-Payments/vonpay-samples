@@ -1,7 +1,12 @@
 import Link from "next/link";
+import { headers } from "next/headers";
+import { mayActFor, signedInUser } from "@/lib/access";
 import { TENANTS } from "@/lib/tenants";
 
-export default function PlatformHome() {
+export default async function PlatformHome() {
+  // List only the tenants this user may act for (lib/access.ts).
+  const user = signedInUser((await headers()).get("authorization"));
+  const tenants = TENANTS.filter((t) => mayActFor(user, t.id));
   return (
     <>
       <div style={{ marginBottom: "2rem" }}>
@@ -15,7 +20,8 @@ export default function PlatformHome() {
       </div>
 
       <div style={{ display: "grid", gap: "0.75rem" }}>
-        {TENANTS.map((t) => (
+        {tenants.length === 0 && <p className="muted">You may not act for any tenant.</p>}
+        {tenants.map((t) => (
           <Link
             key={t.id}
             href={`/tenants/${t.id}`}

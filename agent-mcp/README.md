@@ -27,10 +27,10 @@ Test payments run on a sandbox account backed by a payment provider's test envir
 ### 2. Install the MCP server
 
 ```bash
-npm install -g @vonpay/checkout-mcp@6.10.0
+npm install -g @vonpay/checkout-mcp@8.1.0
 ```
 
-You don't need to launch it manually - the MCP client (whichever one you use) starts it per session via stdio. If you'd rather not install globally, the config below runs `npx -y @vonpay/checkout-mcp@6.10.0`; the runtime fetches it on demand.
+You don't need to launch it manually - the MCP client (whichever one you use) starts it per session via stdio. If you'd rather not install globally, the config below runs `npx -y @vonpay/checkout-mcp@8.1.0`; the runtime fetches it on demand.
 
 **Pin the version.** The config names an exact version, so a new release never reaches your agent until you choose it. Without a version, `npx -y` fetches whatever is newest each time the client starts, with no prompt. To upgrade, read the [changelog](https://www.npmjs.com/package/@vonpay/checkout-mcp?activeTab=versions), then change the version in your config.
 
@@ -47,7 +47,7 @@ Edit `~/.claude.json`. Add the `vonpay-checkout` entry under `mcpServers`:
   "mcpServers": {
     "vonpay-checkout": {
       "command": "npx",
-      "args": ["-y", "@vonpay/checkout-mcp@6.10.0"],
+      "args": ["-y", "@vonpay/checkout-mcp@8.1.0"],
       "env": {
         "VON_PAY_SECRET_KEY": "vp_sk_test_...",
         "VONPAY_MCP_TOOLS": "read"
@@ -239,6 +239,13 @@ With a live key (`vp_sk_live_*`), five tools move real money: `create_payment_in
 The same prompt also asks the person before each checkout session (`create_session`) and each subscription change on a live key.
 
 On a live key, `create_payment_intent`, `capture_payment_intent`, `void_payment_intent` and `create_refund` also need an `idempotencyKey`; without one the call is refused before the person is asked, and nothing is sent. A refund by `transaction` also needs the `sessionId` the payment belongs to, and the prompt then shows the payment's details looked up from Von Payments; without it the call is refused.
+
+Since checkout-mcp 7.0.0, two more live-key calls are refused before the person is asked, and nothing is sent:
+
+- **A charge on a saved card needs `buyerId`.** Pass the `buyerId` the card was saved with, taken from your own customer records, so Von Payments can check that the card belongs to this customer.
+- **A refund needs `amount`** (in minor units). The figure the person approves is then the figure that is sent. The refusal names the amount that can still be refunded, so the agent can call again with that `amount` and the same `idempotencyKey`.
+
+**Your own proxy in front of the API (checkout-mcp 8.0.0 or later).** A live key is sent to a `VONPAY_BASE_URL` that is not a Von Payments host only when the server's MCP configuration has BOTH `VONPAY_ALLOW_CUSTOM_BASE_URL=1` AND `VONPAY_CUSTOM_BASE_URL_CONFIRM` set to exactly the same URL as `VONPAY_BASE_URL`. Either alone stops the server at start. Sandbox keys and the default base URL need neither.
 
 **Your MCP client must support user confirmation prompts** (the MCP "elicitation" feature). If it does not, those tools are refused on a live key - use a client that does, or stay on a sandbox key. The call must also pass `confirmLive: true`, but that flag is set by the AI model, so on its own it proves nothing and is not the safeguard.
 

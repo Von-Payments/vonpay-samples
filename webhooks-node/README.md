@@ -3,20 +3,22 @@
 A standalone reference integration showing how to **receive, verify, and process** Von Payments webhooks. The other samples in this repo show how to *send* API calls - this one shows how to handle the asynchronous events Von Payments delivers back to you.
 
 - **Stack:** Node 20+, Express 5, TypeScript strict, ESM
-- **SDK:** [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) 4.x (`^4.13.0`)
+- **SDK:** [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) 4.x (`^4.17.0`)
 - **Best for:** any merchant or integrator that needs to react to settlement, failures, or refunds
 
 ## What it demonstrates
 
 | Route | Header | Secret | Events |
 |---|---|---|---|
-| `POST /webhooks/vonpay` | `x-vonpay-signature: t=<unix>,v1=<hex>` | Per-endpoint `whsec_*` | `charge.succeeded`, `charge.failed`, `charge.refunded`, `refund.failed`, and the five `subscription.*` events |
+| `POST /webhooks/vonpay` | `x-vonpay-signature: t=<unix>,v1=<hex>` | Per-endpoint `whsec_*` | `charge.succeeded`, `charge.failed`, `charge.refunded`, `refund.failed`, `charge.late_payment_kept`, and the five `subscription.*` events |
 
 The handler shows:
 
 - **One-call verify + parse** with the SDK's `webhooks.constructEvent` - it verifies the HMAC, enforces the replay window, accepts a rotation grace signature, and returns a typed event. No hand-rolled crypto.
 - **Raw-body parsing** (`express.raw` mounted *before* `express.json`) - webhook signatures are computed over the original bytes, not over re-serialized JSON.
-- **Idempotent processing** - a per-event guard so a redelivery (after a 5xx, a manual resend, or a secret rotation) doesn't double-fulfill. The guard is an **early return before the event handler runs** (`server.ts`, search for `isFirstDelivery`). ⚠️ Until 2026-09-12 this sample COMPUTED that flag and used it only in a log line, so the handler ran on every redelivery while this bullet promised it did not - copy the early-return shape, not just the flag.
+- **Idempotent processing** - two guards, so a redelivery (after a 5xx, a manual resend, or a secret rotation) doesn't double-fulfill:
+  - The event id is **claimed before the handler runs** (`claimEvent` in `app.ts`). A delivery of an event that is done gets `200` and does nothing; a delivery that arrives while another is still handling the same event gets `409`, so it is retried later instead of running the handler a second time. The claim is marked done only after the handler succeeded, and freed when it failed.
+  - Fulfilment is keyed to the **order** (`claimPaid`): the session the payment is for, or the payment itself when there is no session. A second, different event for an order that is already paid (a second payment on the same checkout, say) fulfils nothing and is logged for a person to check.
 - **Correct error responses** - `400 { error: "Invalid signature" }` on verification failure; `500` when your handler fails *after* a valid signature, so Von Payments retries the delivery (the event is not marked done, so the retry runs the handler again); `200` only after the handler succeeded, or for a duplicate it already handled.
 - **Safe logging** - log `err.message`, never the full error object or the raw body (both can carry signature/HMAC bytes and, on a future schema bump, PII).
 
@@ -69,7 +71,7 @@ See the [test-in-sandbox guide](https://docs.vonpay.com/guides/test-in-sandbox) 
 A successful delivery prints one structured JSON line per event (note: business IDs like `sessionId` / `transactionId` are deliberately kept out of the log line - they are sensitive deep-link tokens):
 
 ```json
-{"level":"info","route":"/webhooks/vonpay","event":"charge.succeeded","merchantId":"merch_abc123","amount":1499,"currency":"USD"}
+{"level":"info","route":"/webhooks/vonpay","event":"charge.succeeded","msg":"order_fulfilled","merchantId":"merch_abc123","amount":1499,"currency":"USD"}
 ```
 
 A redelivery (same event after a transient 5xx) never reaches the handler at all. It short-circuits before the switch and prints:
@@ -79,6 +81,8 @@ A redelivery (same event after a transient 5xx) never reaches the handler at all
 ```
 
 …and answers `200 {"received":true,"deduped":true}`. The 200 is deliberate: the delivery was accepted, we had simply already acted on it. A non-2xx would make the sender retry the duplicate it just sent.
+
+A redelivery that arrives while the first delivery is still being handled prints `"msg":"delivery_in_progress"` and answers `409`: if the first one fails, the event must still be retried, so this one is not acknowledged.
 
 A bad signature:
 
@@ -90,7 +94,8 @@ A bad signature:
 
 ```
 webhooks-node/
-├── server.ts           # Express app - webhook route + health
+├── server.ts           # reads the settings and starts the app
+├── app.ts              # Express app - webhook route, its handlers, health
 ├── package.json
 ├── tsconfig.json
 ├── .env.example
@@ -112,7 +117,7 @@ const event = vonpay.webhooks.constructEvent(
 
 `constructEvent` parses the header, recomputes `HMAC_SHA256(secret, "${t}.${rawBody}")`, timing-safe-compares against each `v1=` entry (it accepts on any match, so a secret rotation drops no events), enforces the replay window (reject if `now − t > 5 min` or `t − now > 30 sec`), and returns a typed `WebhookEvent`. It throws on any failure - catch it and return `400`.
 
-**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `true` the handler returns 2xx and does nothing else (the field is typed from SDK 2.7.0; this sample's `^4.13.0` covers it). It runs before the dedupe step.
+**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `true` the handler returns 2xx and does nothing else (the field is typed from SDK 2.7.0; this sample's `^4.17.0` covers it). It runs before the dedupe step.
 
 **Raw-body parsing** is mounted on the webhook route ONLY:
 
@@ -127,7 +132,7 @@ If `express.json()` runs first, the original bytes are gone and the HMAC will no
 
 If you sell memberships, select the five subscription events **by name** on your endpoint: `subscription.created`, `subscription.renewed`, `subscription.payment_failed`, `subscription.cancelled`, `subscription.updated`. An endpoint subscribed to `"*"` does not receive them. All five carry the same `data` with the subscription's current state (`status`, `renewal_amount`, `next_bill_at`, `metadata` — your sign-up metadata, as sent — and more), so each handler can simply apply it.
 
-`handleSubscriptionEvent` in `server.ts` shows one handler per event:
+`handleSubscriptionEvent` in `app.ts` shows one handler per event:
 
 | Event | What the sample does | What your system does |
 |---|---|---|
@@ -138,6 +143,8 @@ If you sell memberships, select the five subscription events **by name** on your
 | `subscription.updated` | Applies the new state; logs `changed_fields` and `actor` | Show who changed what in your support view |
 | `charge.*` / `payment_intent.*` with a `subscription_id` (not `charge.refunded`) | Logs it as a renewal payment | Never fulfil it, or fail an order, as a new purchase: the order comes from `subscription.renewed`, a failed renewal from `subscription.payment_failed`. A refund of a renewal charge is still a refund |
 | `charge.succeeded` with `late_payment_auto_refunded: true` | Logs `late_payment_auto_refunded_not_fulfilled` | Do not fulfil, cancel or refund an order on it: a late payment was refunded in full automatically. The `charge.refunded` that goes with it (`reason: "abandoned_payment_reversed"`) is not a refund of a sale either |
+| `charge.late_payment_kept` | Logs a warning with the `payment_intent_id`: a person must check it | Late money that you kept: its automatic give-back failed, and Von Payments recorded your decision to keep it. No money moves on it: record it as kept against `payment_intent_id` for your books. A person checks the order: one still unpaid was paid after all, late, so they fulfil it; a paid order stays paid. Do not refund it, and do not treat it as a new sale. If you did not mean to keep it, contact Von Payments |
+| `refund.failed` with `reason_code: "late_payment_reverse_failed"` | Logs it | Do not refund it: Von Payments' team finishes that give-back |
 | Any event type it does not know, `subscription.*` included | Logs it and acknowledges with `200` | Never fail a delivery you do not recognise |
 
 Two guards make a repeat harmless: the event-id guard on the route, and the `subscription_id` + `billing_cycle` key on renewal orders (two different events for the same cycle still create one order).
@@ -148,8 +155,8 @@ Events arrive in **no guaranteed order**, `charge.*` and `subscription.*` includ
 
 Before flipping this code at `vp_sk_live_*`:
 
-- **Persistent idempotency store.** The in-memory `Set` evaporates on process restart and does not deduplicate across instances behind a load balancer. Keep the sample's order: an event counts as handled only AFTER the handler succeeded. Recording it on arrival turns a failed first attempt into a dropped order, because every retry then reads as a duplicate. Replace the `Set` with one of:
-  - Postgres: a `processed_events` table with a UNIQUE event id and a `status` column. Claim with `INSERT … (event_key, status) VALUES ($1, 'processing') ON CONFLICT DO NOTHING`; zero rows inserted means another delivery has it (answer 200 if its status is `completed`). Set `completed` after the handler succeeds; delete the row if the handler throws, so the retry can claim it.
+- **Persistent idempotency store.** The in-memory maps evaporate on process restart and do not deduplicate across instances behind a load balancer. Keep the sample's order: claim the event before handling it, and count it as handled only AFTER the handler succeeded. Recording it as handled on arrival turns a failed first attempt into a dropped order, because every retry then reads as a duplicate. Replace the event map with one of:
+  - Postgres: a `processed_events` table with a UNIQUE event id and a `status` column. Claim with `INSERT … (event_key, status) VALUES ($1, 'processing') ON CONFLICT DO NOTHING`; zero rows inserted means another delivery has it (answer 200 if its status is `completed`, else 409). Set `completed` after the handler succeeds; delete the row if the handler throws, so the retry can claim it.
   - Redis: claim with `SET event:<key> processing EX 300 NX` (nil means another delivery has it), then `SET event:<key> completed EX 86400` after the handler succeeds, and `DEL event:<key>` if it throws. The short expiry on the claim frees the key if the process dies mid-handler.
 - **Log carefully.** The structured log lines above are the right shape - event type, merchant id, amounts. **Never log the secret, never log the raw body** (it contains the signature, and on a future schema bump may carry PII), and keep session/transaction IDs out of general application logs - they are deep-link tokens with the same trust boundary as the API key.
 - **Monitor delivery failures.** Alert on `level:warn route:/webhooks/vonpay msg:signature_verification_failed` - a sustained spike means the secret is out of sync or someone is probing your endpoint. Alert separately on `level:error msg:handler_failed_after_verification` - that's a bug *you* shipped, not a bad signature.
@@ -172,4 +179,4 @@ There is no `session.expired` / "buyer abandoned the checkout" event today. The 
 
 ## Tested against
 
-`@vonpay/checkout-node` 4.13+ · Node 20+ · Express 5
+`@vonpay/checkout-node` 4.17+ · Node 20+ · Express 5

@@ -1,14 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { VonPayCheckout } from "@vonpay/checkout-node";
 import {
-  eventAlreadyHandled,
-  markEventHandled,
+  claimEvent,
+  finishEvent,
+  getLinkBySessionId,
+  recordLatePaymentKept,
   recordRefund,
+  releaseEvent,
   updateStatus,
 } from "@/lib/storage";
 
 const apiKey = process.env.VON_PAY_SECRET_KEY!;
-const vonpay = new VonPayCheckout(apiKey);
+// Shorter than the SDK's defaults (30 s a try, 2 retries): this client only
+// reads a session (see whatWasPaid), while the sender waits for an answer.
+const vonpay = new VonPayCheckout({ apiKey, timeout: 10_000, maxRetries: 1 });
 
 // The placeholder value .env.example ships with. It is not a secret.
 const PLACEHOLDER_WEBHOOK_SECRET = "whsec_your_endpoint_signing_secret";
@@ -100,16 +105,41 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ received: true });
   }
 
-  // Dedupe on `event.id` (`vp_evt_*`), which is unique per outbound event. A
-  // redelivery (after a timeout or a 5xx, or a manual resend) carries the same
-  // id: acknowledge it and do nothing else. Do NOT build a key from the
-  // payload: one payment can emit more than one event.
-  //
-  // 200, not 4xx: the delivery WAS accepted, it was simply handled already.
-  if (eventAlreadyHandled(event.id)) {
+  // Claim `event.id` (`vp_evt_*`, unique per outbound event) BEFORE acting
+  // on it. A redelivery (after a timeout or a 5xx, or a manual resend)
+  // carries the same id. Do NOT build a key from the payload: one payment can
+  // emit more than one event.
+  const claim = claimEvent(event.id);
+  if (claim === "handled") {
+    // 200, not 4xx: the delivery WAS accepted, it was simply handled already.
     return NextResponse.json({ received: true, deduped: true });
   }
+  if (claim === "handling") {
+    // Another delivery of this event is being handled right now. 5xx, not
+    // 200: if that handling fails, this event must still be retried. The
+    // retry finds it handled (200) or free to run again.
+    return NextResponse.json({ error: "event_in_progress" }, { status: 503 });
+  }
 
+  try {
+    await handle(event);
+  } catch (err) {
+    // OUR handler failed (a store write, or the session read, say). Give the
+    // claim back and answer 500, so the retry runs the handler again.
+    releaseEvent(event.id);
+    console.error("Webhook handler failed:", err instanceof Error ? err.message : String(err));
+    return NextResponse.json({ error: "Handler failed" }, { status: 500 });
+  }
+
+  // Record the event as handled only now, after it was processed without throwing.
+  finishEvent(event.id);
+  return NextResponse.json({ received: true });
+}
+
+type VerifiedEvent = ReturnType<typeof vonpay.webhooks.constructEvent>;
+
+/** Apply one verified event to its link. Throws when a store write or the session read fails. */
+async function handle(event: VerifiedEvent): Promise<void> {
   let nextStatus: "paid" | "failed" | undefined;
   let transactionId: string | undefined;
   let sessionId: string | undefined;
@@ -135,8 +165,9 @@ export async function POST(req: NextRequest) {
     transactionId = event.data.vp_tx_id ?? event.data.transaction_id ?? undefined;
     sessionId = event.data.session_id ?? undefined;
     // What was paid. updateStatus compares it with the link's own amount and
-    // currency, and sends a mismatch to needs_review instead of `paid`.
-    paid = { amount: event.data.amount, currency: event.data.currency };
+    // currency, and sends a mismatch (or an amount nobody can tell) to a
+    // person: needs_review instead of `paid`, or a flag on a link already paid.
+    if (sessionId && getLinkBySessionId(sessionId)) paid = await whatWasPaid(sessionId, event.data);
   } else if (event.type === "charge.failed") {
     nextStatus = "failed";
     sessionId = event.data.session_id ?? undefined;
@@ -147,12 +178,33 @@ export async function POST(req: NextRequest) {
   // just loop the delivery engine forever.
   if (nextStatus && sessionId) {
     // A paid link stays paid, even if a failed attempt's event lands after it.
-    // A second success with a different transaction id goes to needs_review
-    // (see updateStatus in lib/storage.ts).
-    // A payment for a different amount or currency goes to needs_review too.
+    // A second success with a different transaction id keeps the link paid and
+    // flags it for a person (see updateStatus in lib/storage.ts). A payment for
+    // a different amount or currency goes to needs_review on an unpaid link,
+    // and is flagged the same way on a paid one.
     const updated = updateStatus(sessionId, nextStatus, transactionId, paid);
     // Log only the merchant-side identifiers (link id + status). Vonpay
     // session IDs are deep-link tokens — keep them out of general logs.
+    console.log(
+      `webhook ${event.type} →`,
+      updated ? `link ${updated.id} → ${updated.status}` : "(no matching link)",
+    );
+  }
+
+  // Late money that you kept: its automatic give-back failed, and Von Payments
+  // recorded your decision to keep it. No money moves on this event. A link
+  // still unpaid goes to a person, who checks it and fulfils it. ⛔ Do NOT
+  // refund it yourself; if you did not mean to keep it, contact Von Payments.
+  // A paid link stays paid, flagged.
+  if (event.type === "charge.late_payment_kept" && event.data.session_id) {
+    // Found by session id: safe, because only a pending or failed link
+    // changes status. The payment intent id is recorded on the link, because
+    // the SDK keys this event by it.
+    const updated = recordLatePaymentKept(
+      event.data.session_id,
+      event.data.vp_tx_id ?? event.data.transaction_id ?? undefined,
+      event.data.payment_intent_id ?? undefined,
+    );
     console.log(
       `webhook ${event.type} →`,
       updated ? `link ${updated.id} → ${updated.status}` : "(no matching link)",
@@ -186,10 +238,25 @@ export async function POST(req: NextRequest) {
       updated ? `link ${updated.id} → ${updated.status}` : "(no matching link)",
     );
   }
+}
 
-  // Record the event only now, after it was processed without throwing. If
-  // processing threw, the event stays unrecorded and a redelivery retries it.
-  markEventHandled(event.id);
-
-  return NextResponse.json({ received: true });
+/**
+ * What a `charge.succeeded` paid. An event from an older server can leave
+ * `amount` or `currency` out; then read the session from the API, which says
+ * what it charges. A field neither one gives stays null, and the link goes to
+ * needs_review. A read that fails throws, so the delivery is answered 500 and
+ * retried.
+ */
+async function whatWasPaid(
+  sessionId: string,
+  data: { amount: number | null; currency: string | null },
+): Promise<{ amount: number | null; currency: string | null }> {
+  let amount = typeof data.amount === "number" ? data.amount : null;
+  let currency = typeof data.currency === "string" ? data.currency : null;
+  if (amount === null || currency === null) {
+    const session = await vonpay.sessions.get(sessionId);
+    amount ??= typeof session.amount === "number" ? session.amount : null;
+    currency ??= typeof session.currency === "string" ? session.currency : null;
+  }
+  return { amount, currency };
 }

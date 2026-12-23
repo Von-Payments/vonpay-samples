@@ -27,6 +27,7 @@ export interface PaymentNotesProps {
   currency: string;
   refundedAmount?: number;
   otherPayments?: OtherPayment[];
+  needsReview?: boolean;
   reviewNote?: string;
 }
 
@@ -37,6 +38,7 @@ export function PaymentNotes({
   currency,
   refundedAmount,
   otherPayments,
+  needsReview,
   reviewNote,
 }: PaymentNotesProps) {
   const money = (minor: number) => formatMinorAmount(minor, currency);
@@ -47,10 +49,15 @@ export function PaymentNotes({
           Refunded {money(refundedAmount)} of {money(amount)}
         </p>
       ) : null}
-      {status === "needs_review" && (
+      {needsReview === true && status !== "needs_review" && (
+        <p style={{ margin: "4px 0", color: COLORS.needs_review, fontWeight: 600 }}>
+          Needs review. The link stays {LABELS[status] ?? status}: the payment that paid it still stands.
+        </p>
+      )}
+      {(status === "needs_review" || needsReview === true) && (
         <p style={{ margin: "4px 0" }}>
-          Check this link in your dashboard before you fulfil or refund. Do not ask the buyer to
-          pay again.
+          Check this link in your dashboard and read the note below before you act. Do not ask the
+          buyer to pay again.
         </p>
       )}
       {reviewNote && <p style={{ margin: "4px 0" }}>{reviewNote}</p>}

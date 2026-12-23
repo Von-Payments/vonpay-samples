@@ -54,6 +54,14 @@ const BASE_URL =
 
 const vonpay = new VonPayCheckout({ apiKey: SECRET_KEY, baseUrl: BASE_URL });
 
+// Where the buyer's bank sends the buyer back if it asks for a 3-D Secure check
+// on the anchor charge (the buyer is present for that one; a sandbox runs the
+// check on every card payment). Point it at a page on YOUR site that reads the
+// payment from the API (see the payment-intents-3ds sample). A live key needs
+// an https address; a test key also takes http://localhost. Not sent on the
+// merchant-initiated renewal: no buyer is there to be sent anywhere.
+const RETURN_URL = process.env["VON_PAY_RETURN_URL"]?.trim() || "http://localhost:3000/payment-return";
+
 // The card to save, as your payment provider's own reference for it — e.g. the
 // vault handle your browser card form returns on submit. Nothing is made up for
 // you in test mode: a test key runs on your sandbox account's payment provider
@@ -185,6 +193,9 @@ async function main(): Promise<void> {
       // wrong token to the wrong subscriber. Nothing rejects that charge unless
       // this field is present.
       buyerId,
+      // The buyer is present for this charge, so the bank may ask for a 3-D
+      // Secure check: always send where to bring them back.
+      returnUrl: RETURN_URL,
       metadata: {
         sample: "saved-cards-mit",
         subscription_id: subscriptionId,

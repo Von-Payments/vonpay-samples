@@ -3,7 +3,7 @@
 Server-side **save-a-card, then rebill it** flow: vault a reusable card, run the cardholder-initiated anchor charge, then fire a **merchant-initiated (MIT)** recurring renewal against the card on file. Single-script Node.js demo against the Vonpay Checkout API.
 
 - **Stack:** Node 20+, TypeScript strict, ESM
-- **SDK:** [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) 4.x (`^4.13.0`)
+- **SDK:** [`@vonpay/checkout-node`](https://www.npmjs.com/package/@vonpay/checkout-node) 4.x (`^4.17.0`)
 - **Best for:** Subscriptions, recurring billing, scheduled installments, retry/dunning loops - anywhere you charge a saved card while the buyer is not present.
 
 ## What it demonstrates
@@ -12,7 +12,7 @@ Server-side **save-a-card, then rebill it** flow: vault a reusable card, run the
 |---|---|---|
 | 1. Read the capability matrix | `GET /v1/capabilities` | `vonpay.capabilities.get()` |
 | 2. Vault a reusable card (off-session consent) | `POST /v1/tokens` | `vonpay.tokens.create({ setupForFutureUse: "off_session" })` |
-| 3. Cardholder-initiated anchor charge (CIT) | `POST /v1/payment_intents` | `vonpay.paymentIntents.create({ payment_method: { id } })` |
+| 3. Cardholder-initiated anchor charge (CIT), with `buyerId` and a `returnUrl` for the bank's 3-D Secure check | `POST /v1/payment_intents` | `vonpay.paymentIntents.create({ payment_method: { id } })` |
 | 4. Merchant-initiated recurring charge (MIT) | `POST /v1/payment_intents` | `vonpay.paymentIntents.create({ payment_method: { id }, mit: { … } })` |
 
 Every step is a typed SDK method - no raw `fetch`, no hand-rolled signing.
@@ -97,6 +97,7 @@ done { savedCard: 'vp_pmt_test_...', anchorTransactionId: 'vpi_test_...', renewa
 |---|---|---|
 | `VON_PAY_SECRET_KEY` | yes | - |
 | `VON_PAY_PROVIDER_REFERENCE` | when your payment provider needs one | - |
+| `VON_PAY_RETURN_URL` | no (sent as `returnUrl` on the anchor charge only) | `http://localhost:3000/payment-return` |
 | `VON_PAY_BASE_URL` | no | `https://checkout.vonpay.com` |
 
 The default base URL is production (`checkout.vonpay.com`). A `vp_sk_test_` key runs in sandbox mode there, so no host change is needed; set `VON_PAY_BASE_URL` only if support directs you to a different host.

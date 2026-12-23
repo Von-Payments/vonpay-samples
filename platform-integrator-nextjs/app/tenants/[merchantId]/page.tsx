@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import Link from "next/link";
+import { headers } from "next/headers";
 import { notFound } from "next/navigation";
+import { mayActFor, signedInUser } from "@/lib/access";
 import { getTenant } from "@/lib/tenants";
 import { CUSTOMERS } from "@/lib/customers";
 import { formatMinorAmount } from "@/lib/money";
@@ -16,6 +18,11 @@ interface Props {
 
 export default async function TenantPage({ params }: Props) {
   const { merchantId } = await params;
+  // Only a user who may act for this tenant sees its customers and gets its
+  // charge forms. Anyone else gets "not found", the same as for a tenant that
+  // does not exist.
+  const user = signedInUser((await headers()).get("authorization"));
+  if (!mayActFor(user, merchantId)) notFound();
   const tenant = getTenant(merchantId);
   if (!tenant) notFound();
 

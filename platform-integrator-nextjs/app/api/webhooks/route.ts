@@ -3,8 +3,9 @@ import { VonPayCheckout } from "@vonpay/checkout-node";
 import {
   findTenantByVonPayMerchantId,
   getTenantCredentials,
+  type Tenant,
 } from "@/lib/tenants";
-import { getOrderBySession, type OrderRecord } from "@/lib/orders";
+import { claimPaid, getOrderBySession, type OrderRecord } from "@/lib/orders";
 
 /**
  * POST /api/webhooks — multi-tenant webhook receiver.
@@ -41,57 +42,69 @@ import { getOrderBySession, type OrderRecord } from "@/lib/orders";
  * `constructEvent` takes 3 args: (rawBody, signatureHeader, secret).
  */
 
-// Idempotency: in-memory cache for this process. Replace with Redis or
-// equivalent in production — webhook deliveries can hit multiple
-// instances and you must dedupe across them.
+// Idempotency: in-memory claims for this process. Replace with a database
+// table in production — webhook deliveries can hit multiple instances and you
+// must dedupe across them.
 //
-// The dedup key is the TENANT plus the event `id` (`vp_evt_*`) — see the
-// handler below for why the tenant is part of it.
-const seenEventKeys = new Map<string, number>();
+// The key is the TENANT plus the event `id` (`vp_evt_*`) — see the handler
+// below for why the tenant is part of it.
+const eventKeys = new Map<string, { state: "handling" | "handled"; at: number }>();
 const SEEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 // And at most this many keys, so a flood of signed deliveries inside the 24 h
 // cannot grow the map without limit.
 const SEEN_KEY_CAP = 10_000;
 
-/** Peek — has this event already been processed to COMPLETION? Does not record. */
-function alreadyCompleted(eventKey: string): boolean {
-  const now = Date.now();
-  // Sweep stale entries cheap (every call — the map is small).
-  for (const [k, ts] of seenEventKeys) {
-    if (now - ts > SEEN_TTL_MS) seenEventKeys.delete(k);
-  }
-  return seenEventKeys.has(eventKey);
-}
-
 /**
- * Record an event as COMPLETED. Call only AFTER processing has succeeded.
+ * Claim an event BEFORE acting on it.
+ * - "claimed": this delivery now holds the event. Handle it, then call
+ *   `finishEvent`, or `releaseEvent` if the handler fails.
+ * - "handling": another delivery of the same event is being handled now.
+ * - "handled": the event was handled already.
  *
- * ⛔ MARK ON SUCCESS, NOT ON RECEIPT. Until 2026-09-12 this file recorded the
- * key at the moment the event arrived, and then returned early on any later
- * delivery. If processing threw on the FIRST delivery — a DB write timeout, a
- * failed outbound post to the merchant, no attacker required — the event was
- * already recorded as seen. The buyer had paid, the platform never updated its
- * model, and every subsequent delivery, including a manual resend, was dropped
- * as a duplicate.
+ * ⛔ CLAIM FIRST. "Check, act, then record" lets a slow handler and a
+ * redelivery (sent because the first answer was slow) both pass the check and
+ * both act: the order is fulfilled twice.
  *
- * Recording completion instead means a failed first attempt leaves no mark, so
- * a redelivery genuinely retries.
+ * ⛔ And a claim is not a record of success. If the handler throws, the claim
+ * is given back (`releaseEvent`), so the redelivery genuinely retries. Marking
+ * an event done on arrival drops every later delivery, including a manual
+ * resend, after a first attempt that failed: the buyer has paid and the
+ * platform never updates its model.
  *
- * ⚠️ An in-memory Map cannot claim a key atomically, so two duplicate
- * deliveries processed CONCURRENTLY can both run. A real platform inserts the
- * event id into a table with a UNIQUE index as `processing` and updates it to
- * `completed` — which closes that window and survives the restart this Map
+ * In a database the claim is one insert into a table with a UNIQUE index on
+ * (tenant, event id), as `handling`, updated to `handled` when done and
+ * deleted when the handler fails. That also survives the restart this Map
  * does not.
  */
-function markCompleted(eventKey: string): void {
-  if (!seenEventKeys.has(eventKey) && seenEventKeys.size >= SEEN_KEY_CAP) {
+function claimEvent(eventKey: string): "claimed" | "handling" | "handled" {
+  const now = Date.now();
+  // Sweep stale entries cheap (every call — the map is small).
+  for (const [k, entry] of eventKeys) {
+    if (now - entry.at > SEEN_TTL_MS) eventKeys.delete(k);
+  }
+  const entry = eventKeys.get(eventKey);
+  if (entry !== undefined) return entry.state;
+  if (eventKeys.size >= SEEN_KEY_CAP) {
     // Forget the oldest key (a Map iterates in insertion order). ⚠️ A forgotten
     // key reads as new again if it is ever redelivered: one more reason for
     // the durable table described above.
-    const oldest = seenEventKeys.keys().next().value;
-    if (oldest !== undefined) seenEventKeys.delete(oldest);
+    const oldest = eventKeys.keys().next().value;
+    if (oldest !== undefined) eventKeys.delete(oldest);
   }
-  seenEventKeys.set(eventKey, Date.now());
+  eventKeys.set(eventKey, { state: "handling", at: now });
+  return "claimed";
+}
+
+/** Record a claimed event as handled. Call only AFTER processing has succeeded. */
+function finishEvent(eventKey: string): void {
+  const entry = eventKeys.get(eventKey);
+  if (entry !== undefined) entry.state = "handled";
+  else eventKeys.set(eventKey, { state: "handled", at: Date.now() });
+}
+
+/** Give back the claim of an event whose handler failed, so its redelivery runs the handler again. */
+function releaseEvent(eventKey: string): void {
+  if (eventKeys.get(eventKey)?.state === "handling") eventKeys.delete(eventKey);
 }
 
 /**
@@ -189,7 +202,10 @@ export async function POST(req: NextRequest) {
   // timestamp, or malformed header. The SDK client is instantiated with
   // the tenant's API key so its error reporter is tenant-scoped; the
   // signature itself is checked against the whsec_* endpoint secret.
-  const vonpay = new VonPayCheckout(vpSk);
+  // Shorter than the SDK's defaults (30 s a try, 2 retries): besides
+  // verifying, this client only reads a session (see whatWasPaid), while the
+  // sender waits for an answer.
+  const vonpay = new VonPayCheckout({ apiKey: vpSk, timeout: 10_000, maxRetries: 1 });
   let event;
   try {
     event = vonpay.webhooks.constructEvent(rawBody, signature, webhookSecret);
@@ -223,9 +239,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ received: true });
   }
 
-  // Idempotency dedupe — events can be retried by Von Payments; we should
-  // process each unique event at most once. `event.id` (`vp_evt_*`) is unique
-  // per outbound event. Do NOT compose a key from the rest of the payload: a
+  // Idempotency — events can be retried by Von Payments; we should process
+  // each unique event at most once. `event.id` (`vp_evt_*`) is unique per
+  // outbound event. Do NOT compose a key from the rest of the payload: a
   // single money movement can emit more than one event, and a payload-derived
   // key can collapse two distinct events into one.
   //
@@ -236,18 +252,50 @@ export async function POST(req: NextRequest) {
   // be recorded first, and the victim's genuine delivery then dropped as a
   // duplicate. With the tenant in the key, one tenant cannot touch another's.
   const eventKey = `${tenant.id}:${event.id}`;
-  if (alreadyCompleted(eventKey)) {
+  const claim = claimEvent(eventKey);
+  if (claim === "handled") {
     console.log(`Duplicate webhook ${eventKey} for tenant ${tenant.id} — skipping`);
     return NextResponse.json({ received: true, deduped: true });
   }
+  if (claim === "handling") {
+    // Another delivery of this event is being handled right now. 5xx, not
+    // 200: if that handling fails, this event must still be retried. The
+    // retry finds it handled (200) or free to run again.
+    return NextResponse.json({ error: "event_in_progress" }, { status: 503 });
+  }
 
-  // Step 5: process the event for the right tenant. This is where the
-  // platform updates its own data model — mark the order paid, send
-  // a receipt, post to the merchant's outbound webhook, etc.
-  //
-  // Session IDs are deep-link tokens — keep them out of general
-  // application logs and only surface in systems with the same trust
-  // boundary as the API key itself.
+  try {
+    await handle(vonpay, tenant, event);
+  } catch (err) {
+    // OUR handler failed (a database write, or the session read, say). Give
+    // the claim back and answer 500, so the redelivery runs it again.
+    releaseEvent(eventKey);
+    console.error(`[${tenant.name}] webhook handler failed:`, err instanceof Error ? err.message : String(err));
+    return NextResponse.json({ error: "handler_failed" }, { status: 500 });
+  }
+
+  // ⛔ Record the event as handled only now, after it was processed without
+  // throwing. See `claimEvent`.
+  finishEvent(eventKey);
+
+  // Ack with a bare 200 — the delivery engine only needs to know we received
+  // it. Don't echo the internal tenant id back to a third party.
+  return NextResponse.json({ received: true });
+}
+
+type VerifiedEvent = ReturnType<VonPayCheckout["webhooks"]["constructEvent"]>;
+
+/**
+ * Step 5: process the event for the right tenant. This is where the platform
+ * updates its own data model — mark the order paid, send a receipt, post to
+ * the merchant's outbound webhook, etc. Throws when a write or the session
+ * read fails.
+ *
+ * Session IDs are deep-link tokens — keep them out of general application
+ * logs and only surface in systems with the same trust boundary as the API
+ * key itself.
+ */
+async function handle(vonpay: VonPayCheckout, tenant: Tenant, event: VerifiedEvent): Promise<void> {
   console.log(`[${tenant.name}] webhook received: ${event.type}`);
 
   // ⚠️ These are `charge.*`, not `session.*`. `session.*` can be subscribed,
@@ -258,8 +306,9 @@ export async function POST(req: NextRequest) {
   switch (event.type) {
     case "charge.succeeded": {
       // Buyer actually paid. Find the order on YOUR side, for THIS tenant only.
-      const order = orderOfTenant(tenant.id, event.data.session_id);
-      if (!order) {
+      const sessionId = event.data.session_id;
+      const order = orderOfTenant(tenant.id, sessionId);
+      if (!sessionId || !order) {
         // Not an order this tenant created here, or one this server no longer
         // holds (it restarted, or freed the order long after its session
         // expired): do not touch anything. Still ack (200), since a redelivery
@@ -277,24 +326,36 @@ export async function POST(req: NextRequest) {
         break;
       }
       // ⛔ Check what was paid against the order before fulfilling. A payment
-      // for another amount or currency is not this order as priced: hold it
-      // for a person. A field the event leaves out is not a mismatch.
-      const { amount, currency } = event.data;
-      if (
-        (typeof amount === "number" && amount !== order.amount) ||
-        (typeof currency === "string" && currency.toUpperCase() !== order.currency.toUpperCase())
-      ) {
-        order.status = "needs_review";
-        console.error(`[${tenant.name}] order ${order.orderId} paid ${amount} ${currency}, expected ${order.amount} ${order.currency}: held for review`);
+      // for another amount or currency is not this order as priced, and a
+      // payment whose amount nobody can tell is not either: hold it for a
+      // person.
+      const { amount, currency } = await whatWasPaid(vonpay, sessionId, event.data);
+      if (amount === null || currency === null) {
+        if (order.status === undefined || order.status === "failed") order.status = "needs_review";
+        console.error(`[${tenant.name}] order ${order.orderId}: neither the event nor the session says what was paid: held for review`);
         break;
       }
-      // Update your CRM's `orders` row → status=paid and trigger any
-      // downstream effects (fulfillment, receipt, etc.).
+      if (amount !== order.amount || currency.toUpperCase() !== order.currency.toUpperCase()) {
+        // ⛔ A paid order stays paid: a second payment for another amount is a
+        // possible double payment for a person to check, not a reason to undo
+        // the first one.
+        if (order.status === undefined || order.status === "failed") {
+          order.status = "needs_review";
+          console.error(`[${tenant.name}] order ${order.orderId} paid ${amount} ${currency}, expected ${order.amount} ${order.currency}: held for review`);
+        } else {
+          console.warn(`[${tenant.name}] order ${order.orderId} is ${order.status}: another payment of ${amount} ${currency} arrived; order unchanged, check for a double payment by hand`);
+        }
+        break;
+      }
+      // Only the delivery that moves the order to paid fulfils it (paid
+      // already, or held for a person: nothing to do). Update your CRM's
+      // `orders` row → status=paid and queue any downstream effects
+      // (fulfillment, receipt, etc.) in the same transaction.
       // `event.data.transaction_id` is available here; pass it to your
       // systems but avoid logging it verbatim.
-      // Only from unpaid or failed: an order held for a person stays held.
-      if (order.status === undefined || order.status === "failed") order.status = "paid";
-      console.log(`[${tenant.name}] order ${order.orderId} paid`);
+      // ⚠ If fulfilment fails after the order is marked paid, put the order back to
+      // pending (or failed) in the same transaction, so the redelivery fulfils it.
+      if (claimPaid(order)) console.log(`[${tenant.name}] order ${order.orderId} paid`);
       break;
     }
     case "charge.failed": {
@@ -310,6 +371,24 @@ export async function POST(req: NextRequest) {
       // ⛔ A failure never undoes a payment: events arrive out of order.
       order.status ??= "failed";
       console.log(`[${tenant.name}] order ${order.orderId} failed`);
+      break;
+    }
+    case "charge.late_payment_kept": {
+      // Late money that the tenant kept: its automatic give-back failed, and
+      // Von Payments recorded the tenant's decision to keep it. No money moves
+      // on this event. Record it as kept against the payment
+      // (`payment_intent_id`), for the tenant's books. An order still unpaid
+      // here was paid after all, late: hold it for a person, who checks it and
+      // fulfils it. ⛔ Do NOT refund it, and do not treat it as a new sale. If
+      // the tenant did not mean to keep it, the tenant contacts Von Payments.
+      // Same rule: only this tenant's own order. Finding it by `session_id` is
+      // safe here: only an unpaid or failed order changes, and a paid one is
+      // left alone. The SDK keys this event by `payment_intent_id`.
+      const order = orderOfTenant(tenant.id, event.data.session_id);
+      if (order !== undefined && (order.status === undefined || order.status === "failed")) {
+        order.status = "needs_review";
+        console.warn(`[${tenant.name}] order ${order.orderId}: a late payment for it was kept; held for review: record it and fulfil the order; do not refund it`);
+      }
       break;
     }
     case "charge.refunded":
@@ -337,13 +416,26 @@ export async function POST(req: NextRequest) {
       // Unknown event type — ack 200 but take no action.
       break;
   }
+}
 
-  // ⛔ Record completion only now, after the switch above has run without
-  // throwing. If it threw, this line is never reached, the event stays
-  // unrecorded, and a redelivery can genuinely retry it. See `markCompleted`.
-  markCompleted(eventKey);
-
-  // Ack with a bare 200 — the delivery engine only needs to know we received
-  // it. Don't echo the internal tenant id back to a third party.
-  return NextResponse.json({ received: true });
+/**
+ * What a `charge.succeeded` paid. An event from an older server can leave
+ * `amount` or `currency` out; then read the session from the API with the
+ * tenant's key, which says what it charges. A field neither one gives is null:
+ * the caller holds the order, never fulfils it. A read that fails throws, so
+ * the delivery is answered 500 and retried.
+ */
+async function whatWasPaid(
+  vonpay: VonPayCheckout,
+  sessionId: string,
+  data: { amount: number | null; currency: string | null },
+): Promise<{ amount: number | null; currency: string | null }> {
+  let amount = typeof data.amount === "number" ? data.amount : null;
+  let currency = typeof data.currency === "string" ? data.currency : null;
+  if (amount === null || currency === null) {
+    const session = await vonpay.sessions.get(sessionId);
+    amount ??= typeof session.amount === "number" ? session.amount : null;
+    currency ??= typeof session.currency === "string" ? session.currency : null;
+  }
+  return { amount, currency };
 }

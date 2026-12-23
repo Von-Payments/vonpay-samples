@@ -3,7 +3,7 @@
 Minimal end-to-end reference integration on Express 5: create a session, redirect the buyer to `checkout.vonpay.com`, confirm the outcome server-side on `/success`, and verify HMAC webhooks on `/webhooks`.
 
 - **Stack:** Express 5, TypeScript (run via `tsx`)
-- **Von Payments SDK:** `@vonpay/checkout-node` 4.x (`^4.13.0`)
+- **Von Payments SDK:** `@vonpay/checkout-node` 4.x (`^4.17.0`)
 - **What it demonstrates:** session creation with an idempotency key, server-side return confirmation, HMAC webhook verification with raw-body parsing
 
 ## 5-minute setup
@@ -26,7 +26,7 @@ export VON_PAY_WEBHOOK_SECRET=whsec_...
 # Optional: this app's own public address (defaults to http://localhost:3000).
 # Set it when deployed, e.g. https://shop.example.com: the return URL is built
 # from it, and on https the checkout cookie is marked Secure.
-# export BASE_URL=https://shop.example.com
+# export APP_URL=https://shop.example.com   (was BASE_URL)
 
 npm install
 npm run dev
@@ -61,14 +61,15 @@ The `sessions.create()` call sends an idempotency key derived from the order id,
 
 Webhooks carry an `x-vonpay-signature` header of the form `t=<unix-seconds>,v1=<hex>` (the timestamp is inside the header - there is no separate timestamp header). `vonpay.webhooks.constructEvent(rawBody, signatureHeader, webhookSecret)` verifies the HMAC, checks the timestamp is within the freshness window (≤5 min old, ≤30 sec future), and returns a parsed `WebhookEvent` discriminated union. The secret is your **per-endpoint signing secret** (`whsec_…`, set as `VON_PAY_WEBHOOK_SECRET`) - not your API key.
 
-**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `true` the handler returns 2xx and does nothing else (the field is typed from SDK 2.7.0; this sample's `^4.13.0` covers it).
+**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `true` the handler returns 2xx and does nothing else (the field is typed from SDK 2.7.0; this sample's `^4.17.0` covers it).
 
 ## Security notes
 
-- **The webhook handler is the one place that marks an order paid.** It skips an event id it already processed, finds the order by `session_id`, and compares `amount` and `currency` with the order before it marks it paid (a mismatch is held for a person). A `charge.succeeded` with `late_payment_auto_refunded: true` is never fulfilled and leaves the order as it is: it is a late payment that was refunded in full automatically, so the buyer has the money back. A late `charge.failed` never undoes a payment. If the handler throws, it answers `500` and leaves the event unrecorded, so the retry runs it again. Keep the orders and the processed event ids in your database: this sample keeps them in memory, and keeps only the newest 10,000 processed event ids.
+- **The webhook handler is the one place that marks an order paid.** It claims the event id before it handles the event, so a redelivery that arrives while the first is still running is answered `409` and retried later, never run twice. It finds the order by `session_id` and compares `amount` and `currency` with the order before it marks it paid. A figure the event leaves out is read back from the API (`sessions.get`); a mismatch, or a figure nobody can confirm, is held for a person (`needs_review`). The order is marked paid once (`claimPaid`): a second payment event for an order already paid fulfils nothing and is logged for a person. A `charge.late_payment_kept` (late money you kept: its automatic give-back failed, and Von Payments recorded your decision to keep it) holds an unpaid order for a person (`needs_review`: record the money as kept against `payment_intent_id` and fulfil the order; do not refund it, and if you did not mean to keep it, contact Von Payments); a paid order stays paid. A `charge.succeeded` with `late_payment_auto_refunded: true` is never fulfilled and leaves the order as it is: it is a late payment that was refunded in full automatically, so the buyer has the money back. A late `charge.failed` never undoes a payment. If the handler throws, it frees the claim and answers `500`, so the retry runs it again. Keep the orders and the processed event ids in your database (insert the event id with a unique key before handling; mark the order paid with one conditional update): this sample keeps them in memory, and keeps only the newest 10,000 processed event ids.
+- **Every page refuses to be framed.** Each response carries `Content-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`, so another site cannot put the Pay button in a hidden frame. `/success` also sends `Referrer-Policy: no-referrer`. The policy has no `form-action`: the Pay form's answer redirects to the checkout page, and browsers check that redirect against it. If you add scripts, styles or images, widen the policy for them.
 - **Rate-limit `/checkout` before you deploy.** Every call creates a session on your key, and this sample has no rate limit or bot protection. Its in-memory order map refuses new checkouts (`503`) at 10,000 entries: it first frees unpaid orders whose session expired more than 5 days ago (a payment can still complete for up to 24 hours after a session's time limit, and its webhook is then retried for about 79 hours), and never a paid one. The cap protects memory; it is not a rate limit. Behind a proxy or load balancer, take the caller's address from the header your own proxy sets, never from one the caller can send: otherwise one caller looks like many, or every buyer looks like one.
 - **Always use raw body for webhook verification.** This sample mounts `express.raw({ type: "application/json" })` only on `/webhooks` so the body is the exact bytes that were signed, not a parsed object.
-- **Pin the SDK.** `"latest"` drifts silently; this sample pins the major (`^4.13.0`) and commits a lockfile.
+- **Pin the SDK.** `"latest"` drifts silently; this sample pins the major (`^4.17.0`) and commits a lockfile.
 - **Two different secrets.** The webhook signing secret (`whsec_…`, set as `VON_PAY_WEBHOOK_SECRET`) signs webhooks. The API key (`vp_sk_*`) authenticates API calls and is what confirms a return. A per-merchant session signing secret (`ss_*`) is not used: it cannot verify the return redirect.
 
 ## Related
@@ -76,5 +77,5 @@ Webhooks carry an `x-vonpay-signature` header of the form `t=<unix-seconds>,v1=<
 - [Quickstart](https://docs.vonpay.com/quickstart)
 - [Node SDK reference](https://docs.vonpay.com/sdks/node-sdk)
 - [Webhook verification guide](https://docs.vonpay.com/integration/webhook-verification)
-- `samples/checkout-nextjs` - same flow on Next.js App Router
-- `samples/checkout-flask` - Python equivalent
+- [checkout-nextjs](../checkout-nextjs) - same flow on Next.js App Router
+- [checkout-flask](../checkout-flask) - Python equivalent

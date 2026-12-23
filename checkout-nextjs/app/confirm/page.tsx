@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { VonPayCheckout } from "@vonpay/checkout-node";
 import { formatMinorAmount } from "@/lib/money";
+import { appUrl } from "@/lib/app-url";
 import { readOnce } from "@/lib/confirm-cache";
 import { CHECKOUT_COOKIE, getOrderBySession, sessionForCheckoutRef } from "@/lib/orders";
 
@@ -26,7 +27,7 @@ export default async function ConfirmPage({
 }) {
   const params = await searchParams;
   const apiKey = process.env.VON_PAY_SECRET_KEY ?? "";
-  const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
+  const baseUrl = appUrl();
 
   // ⚠️ Match the return to an order YOUR server created, before anything else.
   // `confirmReturn` answers "did this session succeed?" for ANY session on

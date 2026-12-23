@@ -8,7 +8,7 @@ without sending the buyer to a hosted checkout page.
 - **Stack:** Node 20+ / Express 5 / TypeScript (server, run via `tsx`) +
   a static HTML/JS page (browser)
 - **Von Payments SDKs:**
-  - Server: `@vonpay/checkout-node` 4.x (`^4.13.0`)
+  - Server: `@vonpay/checkout-node` 4.x (`^4.17.0`)
   - Browser: the Embedded Fields SDK, loaded from the CDN, pinned to
     `https://js.vonpay.com/v1.54.1/vora.js` with its Subresource Integrity
     hash (CDN `<script>` - there is no public npm package to install)
@@ -91,6 +91,13 @@ The handshake:
 records the checkout on the server and sets an httpOnly cookie naming it, so a
 browser can only charge its own checkout. `POST /api/charge` then:
 
+- sends the checkout's customer as `buyerId`, on the session and on the
+  charge. The server makes this id for each new checkout (a stand-in for your
+  signed-in customer's id) and never takes it from the browser. The card the
+  browser saves on the session is saved for that customer, and the API refuses
+  a card saved for a different customer (`404 payment_method_not_found`), so a
+  token taken from another checkout is not charged here. Send `buyerId` on
+  every charge of a saved card;
 - sends the checkout's `sessionId` with the charge, so the API refuses it if
   the embed already charged this session at submit (send it only for this
   session's own purchase, never on a later upsell or renewal);

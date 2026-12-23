@@ -1,10 +1,12 @@
 """Von Payments Checkout — Flask sample app."""
 
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
+from typing import Any, Dict, Optional, Tuple
 
 import httpx
 from flask import Flask, Response, redirect, request, jsonify
@@ -29,11 +31,16 @@ if not WEBHOOK_SECRET or WEBHOOK_SECRET == "whsec_your_endpoint_signing_secret":
         "VON_PAY_WEBHOOK_SECRET is required (whsec_...). Copy .env.example to .env "
         "and set it to your endpoint's signing secret."
     )
-BASE_URL = os.environ["BASE_URL"].rstrip("/")
+# The old name of APP_URL: say so instead of starting with the wrong address.
+if "BASE_URL" in os.environ and "APP_URL" not in os.environ:
+    raise SystemExit("BASE_URL was renamed to APP_URL. Rename it in .env.")
+# This app's own public address, e.g. https://shop.example.com when deployed.
+# The return URL is built from it; on https the checkout cookie is marked Secure.
+APP_URL = os.environ["APP_URL"].rstrip("/")
 
 # The SDK targets production by default; a ``vp_sk_test_*`` key runs in sandbox
 # mode there (no separate host). Override VON_PAY_BASE_URL only if support
-# directs you elsewhere. (BASE_URL above is THIS app's own address.)
+# directs you elsewhere. (APP_URL above is THIS app's own address.)
 VON_PAY_BASE_URL = (
     os.environ.get("VON_PAY_BASE_URL", "").rstrip("/") or "https://checkout.vonpay.com"
 )
@@ -140,23 +147,91 @@ def _has_room_for_checkout() -> bool:
         _free_expired_orders()
     return len(ORDERS_BY_SESSION) < MAX_STORED_CHECKOUTS
 
-# Webhook event ids (``vp_evt_*``) processed to completion. Recorded only AFTER
-# the handler succeeded, so a failed attempt is retried, not dropped. A real
-# app keeps these in a table with a UNIQUE event id. A dict keeps insertion
-# order, so it keeps the newest HANDLED_EVENT_CAP ids: a flood of signed
-# deliveries cannot grow it without limit.
-HANDLED_EVENT_IDS: Dict[str, None] = {}
+# Webhook event ids (``vp_evt_*``): "processing" while one delivery handles the
+# event, "done" once the handler succeeded. A real app keeps these in a table
+# with a UNIQUE event id. At most HANDLED_EVENT_CAP ids are kept, so a flood of
+# signed deliveries cannot grow it without limit.
+HANDLED_EVENT_IDS: Dict[str, str] = {}
 HANDLED_EVENT_CAP = 10_000
+# Flask serves requests on several threads: one lock makes each claim and each
+# order change a single step that two deliveries cannot interleave.
+_STATE_LOCK = threading.Lock()
 
 
-def _mark_event_handled(event_id: str) -> None:
-    if event_id in HANDLED_EVENT_IDS:
-        return
-    if len(HANDLED_EVENT_IDS) >= HANDLED_EVENT_CAP:
-        # Forget the oldest id. A forgotten id reads as new again if it is ever
-        # redelivered: one more reason to keep these in a database table.
-        del HANDLED_EVENT_IDS[next(iter(HANDLED_EVENT_IDS))]
-    HANDLED_EVENT_IDS[event_id] = None
+def _claim_event(event_id: str) -> str:
+    """Claim an event BEFORE handling it.
+
+    Returns "claimed" when this delivery now owns the event, else the state
+    another delivery left: "processing" or "done". ⛔ Claim first, record
+    "done" only on success: checking, handling, then marking lets a retry that
+    arrives during a slow handler run it twice, and marking "done" on arrival
+    drops the event for good when the handler fails. In a database: INSERT the
+    event id as 'processing' with ON CONFLICT DO NOTHING.
+    """
+    with _STATE_LOCK:
+        state = HANDLED_EVENT_IDS.get(event_id)
+        if state is not None:
+            return state
+        if len(HANDLED_EVENT_IDS) >= HANDLED_EVENT_CAP:
+            # Forget the oldest finished id. A forgotten id reads as new again if
+            # it is ever redelivered: one more reason to keep these in a table.
+            oldest = next((k for k, v in HANDLED_EVENT_IDS.items() if v == "done"), None)
+            if oldest is not None:
+                del HANDLED_EVENT_IDS[oldest]
+        HANDLED_EVENT_IDS[event_id] = "processing"
+        return "claimed"
+
+
+def _finish_event(event_id: str) -> None:
+    """The handler succeeded: the event is done (moved to newest, for the cap)."""
+    with _STATE_LOCK:
+        HANDLED_EVENT_IDS.pop(event_id, None)
+        HANDLED_EVENT_IDS[event_id] = "done"
+
+
+def _release_event(event_id: str) -> None:
+    """The handler failed: free the claim, so the retry runs the handler again."""
+    with _STATE_LOCK:
+        if HANDLED_EVENT_IDS.get(event_id) == "processing":
+            del HANDLED_EVENT_IDS[event_id]
+
+
+_CHECKOUT_ORIGIN = urlsplit(VON_PAY_BASE_URL)
+
+
+def _is_hosted_checkout_url(value: Any) -> bool:
+    """True for an address on the hosted checkout: the API's own scheme and host
+    (the checkout page lives there; no separate host), with no user name or
+    password in it. Any other address is refused, never followed."""
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.netloc
+    except ValueError:
+        return False
+    return (
+        url.scheme == _CHECKOUT_ORIGIN.scheme
+        and host == _CHECKOUT_ORIGIN.netloc
+        and url.username is None
+        and url.password is None
+    )
+
+
+def _claim_paid(order: Dict[str, Any]) -> bool:
+    """Mark the order paid, once: True when this call moved it to "paid".
+
+    A second event for the same order (a second payment on the session, say)
+    changes nothing. Only from pending or failed: an order held for a person
+    stays held. In a database this is one conditional write, in the same
+    transaction as the fulfilment job it queues: ``UPDATE orders SET status =
+    'paid' WHERE id = %s AND status IN ('pending', 'failed') RETURNING id``.
+    """
+    with _STATE_LOCK:
+        if order["status"] not in ("pending", "failed"):
+            return False
+        order["status"] = "paid"
+        return True
 
 
 # ⚠ Before deploying, rate-limit /checkout (per IP and per buyer) and put bot
@@ -174,7 +249,7 @@ def create_checkout():
     try:
         session = checkout.sessions.create(
             amount=amount, currency=currency, country="US",
-            success_url=f"{BASE_URL}/success",
+            success_url=f"{APP_URL}/success",
             metadata={"order_id": order_id},
             # Key on YOUR order id. Here orderId is made per request, so this only dedupes the SDK's own retry of this call; to dedupe a double-click or refresh, create the order first and reuse its id.
             idempotency_key=f"session:{order_id}",
@@ -183,6 +258,10 @@ def create_checkout():
         # One line, not a traceback per request. The code only: the API's own
         # wording is for you, not for the buyer.
         app.logger.error("Checkout error: %s", _error_name(e))
+        return jsonify({"error": "Failed to create checkout session"}), 500
+    # ⛔ The buyer is sent only to the hosted checkout (see _is_hosted_checkout_url).
+    if not _is_hosted_checkout_url(session.checkout_url):
+        app.logger.error("Checkout error: the session's checkout address is not the hosted checkout. Not followed.")
         return jsonify({"error": "Failed to create checkout session"}), 500
     # Remember which order this session pays for, on YOUR server. The return
     # page looks the order up from this record, never from the URL.
@@ -208,7 +287,7 @@ def create_checkout():
         httponly=True,
         samesite="Lax",
         path="/",
-        secure=BASE_URL.startswith("https://"),
+        secure=APP_URL.startswith("https://"),
     )
     return response
 
@@ -236,11 +315,16 @@ def webhooks() -> ResponseReturnValue:
     if event.test_event:
         return jsonify({"received": True})
 
-    # Dedupe on ``event.id`` (``vp_evt_*``), unique per outbound event. A
-    # redelivery (after a timeout or a 5xx, or a manual resend) carries the same
-    # id: acknowledge it with 200 and do nothing else.
-    if event.id in HANDLED_EVENT_IDS:
+    # Claim ``event.id`` (``vp_evt_*``, unique per outbound event) BEFORE
+    # handling it. A redelivery (after a timeout or a 5xx, or a manual resend)
+    # carries the same id: once done, acknowledge it with 200 and do nothing
+    # else. While another delivery of it is still being handled, answer 409, not
+    # 200: if that one fails, the event must still be retried.
+    claim = _claim_event(event.id)
+    if claim == "done":
         return jsonify({"received": True, "deduped": True})
+    if claim == "processing":
+        return jsonify({"error": "event_in_progress"}), 409
 
     # Branch on event type. `charge.succeeded` is the event that means the buyer
     # actually paid; do NOT fulfill orders on `charge.failed`. Session IDs
@@ -257,7 +341,7 @@ def webhooks() -> ResponseReturnValue:
         session_id = data.get("session_id")
         order = ORDERS_BY_SESSION.get(session_id) if session_id else None
         if event.type == "charge.succeeded":
-            if order is None:
+            if order is None or not isinstance(session_id, str):
                 # Not a checkout this app started, or one it no longer holds (it
                 # restarted, or freed the order long after its session expired).
                 # Acknowledge: a retry cannot make the order appear. ⚠ The buyer
@@ -278,47 +362,105 @@ def webhooks() -> ResponseReturnValue:
                     "Order %s: a late payment was refunded automatically. Not fulfilled; order unchanged.",
                     order["order_id"],
                 )
-            elif not _paid_as_priced(order, data.get("amount"), data.get("currency")):
-                # ⛔ A payment for another amount or currency is not this order
-                # as priced: hold it for a person. A field the event leaves out
-                # is not a mismatch.
-                order["status"] = "needs_review"
-                app.logger.error(
-                    "Order %s: paid %s %s, expected %s %s. Not fulfilled.",
-                    order["order_id"], data.get("amount"), data.get("currency"),
-                    order["amount"], order["currency"],
-                )
-            elif order["status"] in ("pending", "failed"):
-                # Only from pending or failed: an order held for a person stays held.
-                order["status"] = "paid"
-                # Replace this with your order-fulfillment logic (mark the order
-                # row paid, ship, send the receipt). Pass
-                # ``data["transaction_id"]`` to your fulfillment system but
-                # avoid logging it verbatim.
-                app.logger.info("Order %s paid.", order["order_id"])
+            else:
+                # ⛔ Check what was paid against the order before fulfilling. A
+                # payment for another amount or currency is not this order as
+                # priced: hold it for a person. A figure the event leaves out is
+                # read back from the API; one nobody can confirm is held too,
+                # never assumed.
+                amount, currency = _paid_figures(session_id, data.get("amount"), data.get("currency"))
+                if not _paid_as_priced(order, amount, currency):
+                    # ⛔ A paid order stays paid: a second payment for another
+                    # amount is a possible double payment for a person to
+                    # check, not a reason to undo the first one.
+                    if order["status"] in ("pending", "failed"):
+                        order["status"] = "needs_review"
+                        app.logger.error(
+                            "Order %s: paid %s %s, expected %s %s. Not fulfilled.",
+                            order["order_id"], amount, currency,
+                            order["amount"], order["currency"],
+                        )
+                    else:
+                        app.logger.warning(
+                            "Order %s is %s: another payment of %s %s arrived. "
+                            "Order unchanged; check for a double payment by hand.",
+                            order["order_id"], order["status"], amount, currency,
+                        )
+                elif _claim_paid(order):
+                    # ⛔ The ORDER is marked paid once: a second event for an
+                    # order already paid fulfils nothing. Replace this with your
+                    # order-fulfillment logic (ship, send the receipt), queued
+                    # in the same transaction that marks the order paid. Pass
+                    # ``data["transaction_id"]`` to your fulfillment system but
+                    # avoid logging it verbatim. ⚠ If fulfilment fails after the
+                    # order is marked paid, put the order back to pending (or
+                    # failed) in the same transaction, so the redelivery fulfils it.
+                    app.logger.info("Order %s paid.", order["order_id"])
+                else:
+                    # The buyer may have paid twice: a person checks it.
+                    app.logger.warning(
+                        "Order %s: a payment arrived for an order that is %s. "
+                        "Not fulfilled again; check it by hand.",
+                        order["order_id"], order["status"],
+                    )
         elif event.type == "charge.failed":
             # Payment did not complete — do not fulfill. ⛔ A failure never
             # undoes a payment: events arrive out of order, and a declined first
             # attempt can land after the payment that went through.
             if order is not None and order["status"] == "pending":
                 order["status"] = "failed"
+        elif event.type == "charge.late_payment_kept":
+            # Late money that you kept: its automatic give-back failed, and Von
+            # Payments recorded your decision to keep it. No money moves on this
+            # event. Record it as kept against the payment (`payment_intent_id`),
+            # for your books. An order still unpaid here was paid after all,
+            # late: hold it for a person, who checks it and fulfils it. ⛔ Do NOT
+            # refund it yourself, and do not treat it as a new sale. If you did
+            # not mean to keep it, contact Von Payments. A paid order stays paid.
+            # Finding the order by `session_id` is safe here: only a pending or
+            # failed order changes, and a paid one is left alone. The SDK keys
+            # this event by `payment_intent_id`.
+            if order is not None and order["status"] in ("pending", "failed"):
+                order["status"] = "needs_review"
+                app.logger.warning(
+                    "Order %s: a late payment for it was kept. Held for a person: record it and fulfil the order; do not refund it.",
+                    order["order_id"],
+                )
         # Unknown event types — accept the webhook (ack 200) but take no action.
     except Exception as e:  # noqa: BLE001 — any handler failure must be retried
-        # OUR handler failed (a database write, say). 500 so the sender retries;
-        # the event is not recorded, so the retry runs the handler again.
+        # OUR handler failed (a database write, an API read). Free the claim and
+        # answer 500, so the sender retries and the retry runs the handler again.
+        _release_event(event.id)
         app.logger.error("Webhook handler failed: %s", type(e).__name__)
         return jsonify({"error": "handler_failed"}), 500
 
-    # Record the event only now, after it was processed without throwing.
-    _mark_event_handled(event.id)
+    # Record the event as done only now, after it was processed without throwing.
+    _finish_event(event.id)
     return jsonify({"received": True})
 
 
+def _paid_figures(session_id: str, amount: Any, currency: Any) -> Tuple[Any, Any]:
+    """The amount and currency a charge.succeeded paid.
+
+    An event can leave either out (``None``); then the session is read back from
+    the API with your key, and its figures stand in (a session is paid for its
+    own amount). Raises when the read fails, so the delivery is answered 500 and
+    retried.
+    """
+    if isinstance(amount, int) and isinstance(currency, str):
+        return amount, currency
+    session = checkout.sessions.get(session_id)
+    return (
+        amount if isinstance(amount, int) else session.amount,
+        currency if isinstance(currency, str) else session.currency,
+    )
+
+
 def _paid_as_priced(order: Dict[str, Any], amount: Any, currency: Any) -> bool:
-    """True when the reported payment matches the order's own amount and currency."""
-    if isinstance(amount, int) and amount != order["amount"]:
+    """True only when the payment's amount and currency are both known and match the order."""
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount != order["amount"]:
         return False
-    if isinstance(currency, str) and currency.upper() != order["currency"]:
+    if not isinstance(currency, str) or currency.upper() != order["currency"]:
         return False
     return True
 
@@ -376,7 +518,7 @@ def success():
         # authenticated session read is what answers "did this buyer pay".
         outcome = checkout.sessions.confirm_return(
             params,
-            expected_success_url=f"{BASE_URL}/success",
+            expected_success_url=f"{APP_URL}/success",
             expected_key_mode=expected_mode,
             expected_session_id=started_session_id,
             expected_amount=order["amount"],
@@ -469,7 +611,19 @@ def success():
 
 
 @app.after_request
-def no_referrer_on_return(response: Response) -> Response:
+def security_headers(response: Response) -> Response:
+    # Every response: no framing (a framed Pay button can be clicked by a buyer
+    # who cannot see it), a content policy that allows nothing these pages do
+    # not use (they load no script, style or image), no type guessing, and a
+    # Referer that carries only the origin to another site. No ``form-action``:
+    # the Pay form's answer redirects to the checkout page, and browsers check
+    # that redirect against ``form-action`` too.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     # The return URL carries the session id and the signed return query. Send
     # no Referer from that page, so a link or an asset on it cannot pass them on.
     if request.path == "/success":

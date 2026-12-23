@@ -3,7 +3,7 @@
 Minimal end-to-end reference integration on Flask 3: create a session, redirect the buyer to `checkout.vonpay.com`, confirm the outcome server-side on `/success`, and verify HMAC webhooks on `/webhooks`. Python equivalent of the Express and Next.js samples.
 
 - **Stack:** Flask 3+, Python 3.9+
-- **Von Payments SDK:** [`vonpay-checkout`](https://pypi.org/project/vonpay-checkout/) 4.x (`>=4.7,<5`)
+- **Von Payments SDK:** [`vonpay-checkout`](https://pypi.org/project/vonpay-checkout/) 4.x (`>=4.17,<5`)
 - **What it demonstrates:** session creation with an idempotency key, server-side return confirmation, HMAC webhook verification with raw-body parsing
 
 ## 5-minute setup
@@ -28,7 +28,7 @@ cp .env.example .env
 
 export VON_PAY_SECRET_KEY=vp_sk_test_...
 export VON_PAY_WEBHOOK_SECRET=whsec_...
-export BASE_URL=http://localhost:5000
+export APP_URL=http://localhost:5000   # this app's own address (was BASE_URL)
 
 flask --app app run
 ```
@@ -49,7 +49,7 @@ ngrok http 5000
 
 ```
 app.py           - Flask app: /, /checkout, /webhooks, /success, /health
-requirements.txt - flask + vonpay-checkout
+requirements.txt - flask, httpx, vonpay-checkout (each with an upper bound)
 ```
 
 The `sessions.create()` call sends an idempotency key derived from the order id (a retry that reuses the same order id returns the same session. This sample creates its order id per request, so in your code create the order first and reuse its id - otherwise a double-click or refresh still makes a second session) and returns a `CheckoutSession` dataclass with `id`, `checkout_url`, `expires_at`. The server redirects the buyer to `checkout_url`. After payment, the buyer is redirected back to `/success` with a signed query string. ⚠️ This sample does **not** verify that signature, deliberately: returns are signed with a platform-wide secret no merchant holds, so a per-merchant `ss_*` can only ever fail the check. ``sessions.confirm_return()`` instead re-reads the session from the API using your own secret key - an authenticated answer to “did this buyer pay”, which the signature never was.
@@ -63,17 +63,19 @@ The `sessions.create()` call sends an idempotency key derived from the order id 
 
 Webhooks carry an `x-vonpay-signature` header of the form `t=<unix-seconds>,v1=<hex>` (the timestamp is inside the header - there is no separate timestamp header). `checkout.webhooks.construct_event(raw_body, signature_header, webhook_secret)` verifies the HMAC, checks the timestamp is within the freshness window (≤5 min old, ≤30 sec future), and returns a parsed `WebhookEvent`. The secret is your **per-endpoint signing secret** (`whsec_…`, set as `VON_PAY_WEBHOOK_SECRET`) - not your API key.
 
-**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `True` the handler returns 2xx and does nothing else (the field exists from SDK 2.7; this sample's `>=4.7,<5` covers it).
+**Check `event.test_event` first.** A delivery from **Send test event** is signed like a real one and can carry a real session's ids, so when it is `True` the handler returns 2xx and does nothing else (the field exists from SDK 2.7; this sample's `>=4.17,<5` covers it).
 
 The webhook handler branches on `event.type`. `charge.succeeded` means the buyer actually paid - do **not** fulfill on `charge.failed`. Unknown event types are acked (200) with no action. ⚠️ **Fulfil from `charge.succeeded`, not `session.succeeded`.** `session.succeeded` can be subscribed, but it is sent only for a payment on the checkout page Von Payments hosts, and `charge.succeeded` is sent for that payment too. Handle one family only, or a hosted-page order is fulfilled twice; `charge.*` covers every payment path.
 
 ## Security notes
 
 - **Always use raw body for webhook verification.** This sample uses `request.get_data(as_text=True)` to grab the unparsed body before signature verification. `MAX_CONTENT_LENGTH` caps a request body at 1 MB, so a larger one is refused (`413`) before it is read.
-- **The webhook handler is the one place that marks an order paid.** It skips an event id it already processed, finds the order by `session_id`, and compares `amount` and `currency` with the order before it marks it paid (a mismatch is held for a person). A `charge.succeeded` whose `data` has `late_payment_auto_refunded` set to `true` is never fulfilled and leaves the order as it is: it is a late payment that was refunded in full automatically, so the buyer has the money back. A late `charge.failed` never undoes a payment. If the handler raises, it answers `500` and leaves the event unrecorded, so the retry runs it again. Keep orders and processed event ids in your database: this sample keeps them in memory, and keeps only the newest 10,000 processed event ids.
+- **The webhook handler is the one place that marks an order paid.** It claims the event id before it handles the event, so a redelivery that arrives while the first is still running is answered `409` and retried later, never run twice. It finds the order by `session_id` and compares `amount` and `currency` with the order before it marks it paid. A figure the event leaves out is read back from the API (`sessions.get`); a mismatch, or a figure nobody can confirm, is held for a person (`needs_review`). The order is marked paid once: a second payment event for an order already paid fulfils nothing and is logged for a person. A `charge.late_payment_kept` (late money you kept: its automatic give-back failed, and Von Payments recorded your decision to keep it) holds an unpaid order for a person (`needs_review`: record the money as kept against `payment_intent_id` and fulfil the order; do not refund it, and if you did not mean to keep it, contact Von Payments); a paid order stays paid. A `charge.succeeded` whose `data` has `late_payment_auto_refunded` set to `true` is never fulfilled and leaves the order as it is: it is a late payment that was refunded in full automatically, so the buyer has the money back. A late `charge.failed` never undoes a payment. If the handler raises, it frees the claim and answers `500`, so the retry runs it again. Keep orders and processed event ids in your database (insert the event id with a unique key before handling; mark the order paid with one conditional update): this sample keeps them in memory, behind one lock, and keeps only the newest 10,000 processed event ids.
 - **Rate-limit `/checkout` before you deploy.** Every call creates a session on your key, and this sample has no rate limit or bot protection. Its in-memory order dict refuses new checkouts (`503`) at 10,000 entries: it first frees unpaid orders whose session expired more than 5 days ago (a payment can still complete for up to 24 hours after a session's time limit, and its webhook is then retried for about 79 hours), and never a paid one. The cap protects memory; it is not a rate limit. Behind a proxy or load balancer, take the caller's address from the header your own proxy sets, never from one the caller can send: otherwise one caller looks like many, or every buyer looks like one.
 - **Two different secrets.** The webhook signing secret (`whsec_…`, set as `VON_PAY_WEBHOOK_SECRET`) signs webhooks. The API key (`vp_sk_*`) authenticates API calls and is what confirms a return. A per-merchant session signing secret (`ss_*`) is not used: it cannot verify the return redirect.
 - **Session IDs are deep-link tokens.** Keep `session_id` / `transaction_id` out of general application logs. `/success` answers with `Referrer-Policy: no-referrer`, so its URL is not passed on to another site.
+- **Every page refuses to be framed.** Each response carries `Content-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`, so another site cannot put the Pay button in a hidden frame. The policy has no `form-action`: the Pay form's answer redirects to the checkout page, and browsers check that redirect against it. If you add scripts, styles or images, widen the policy for them.
+- **`FLASK_DEBUG` stays off.** `python app.py` turns Flask's debugger on only when `FLASK_DEBUG=true`. Never set it on a server anyone else can reach: the debugger runs code typed into the error page.
 
 ## Going to production
 

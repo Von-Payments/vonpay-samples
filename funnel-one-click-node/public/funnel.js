@@ -42,6 +42,8 @@ async function api(path, body) {
 }
 
 let vora = null;
+/** The one-time token of the add-on offer on screen: the add-on request sends it back. */
+let offerToken = null;
 
 function show(step) {
   for (const id of ["order-step", "add-on-step", "done-step"]) $(id).hidden = id !== step;
@@ -64,7 +66,9 @@ function unknownOutcome() {
 }
 
 function offerAddOn(offer) {
-  $("add-on-text").textContent = `Add ${offer.name} for ${offer.display_price}, charged to the card you just used. One click, nothing to type.`;
+  // The server's words for the offer: it records the same words with the charge.
+  $("add-on-text").textContent = offer.terms;
+  offerToken = offer.offer_token;
   show("add-on-step");
 }
 
@@ -187,10 +191,11 @@ function wireAddOn() {
   $("add-on-yes").addEventListener("click", async () => {
     if (charging) return;
     charging = true;
+    const pressedAt = new Date().toISOString();
     $("add-on-yes").disabled = true;
     $("add-on-no").disabled = true;
     try {
-      afterAddOn(await api("/api/add-on", { offer_id: "refill-pack" }));
+      afterAddOn(await api("/api/add-on", { offer_id: "refill-pack", offer_token: offerToken, pressed_at: pressedAt }));
     } catch (err) {
       if (!err.outcomeUnknown) {
         done("Your order is paid.", "The add-on was not added.");

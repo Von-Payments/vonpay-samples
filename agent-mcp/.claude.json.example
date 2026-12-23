@@ -5,7 +5,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@vonpay/checkout-mcp@6.10.0"
+        "@vonpay/checkout-mcp@8.1.0"
       ],
       "env": {
         "VON_PAY_SECRET_KEY": "vp_sk_test_REPLACE_ME",

@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import QRCode from "qrcode";
 import { getLink } from "@/lib/storage";
 import { formatMinorAmount } from "@/lib/money";
+import { HOSTED_CHECKOUT_HOST, isHostedCheckoutUrl } from "@/lib/checkout-url";
 import LinkStatusPoller from "./status-poller";
 
 export default async function LinkDetailPage({
@@ -12,6 +13,24 @@ export default async function LinkDetailPage({
   const { id } = await params;
   const link = getLink(id);
   if (!link) notFound();
+
+  // Share only an https address on the hosted checkout. Anything else in the
+  // stored record is shown as refused, never as a link or a QR code a buyer
+  // would follow.
+  if (!isHostedCheckoutUrl(link.checkoutUrl)) {
+    console.error(`Pay link ${link.id}: its checkout URL is not on ${HOSTED_CHECKOUT_HOST}; not shown.`);
+    return (
+      <main>
+        <p>
+          <a href="/links">← Back to dashboard</a>
+        </p>
+        <h1>{link.description}</h1>
+        <p role="alert">
+          This link&apos;s checkout address is not on {HOSTED_CHECKOUT_HOST}, so it is not shown. Create a new link.
+        </p>
+      </main>
+    );
+  }
 
   const qrDataUrl = await QRCode.toDataURL(link.checkoutUrl, {
     width: 240,
@@ -75,6 +94,7 @@ export default async function LinkDetailPage({
             transactionId: link.transactionId,
             refundedAmount: link.refundedAmount,
             otherPayments: link.otherPayments,
+            needsReview: link.needsReview,
             reviewNote: link.reviewNote,
           }}
         />
