@@ -7,17 +7,17 @@ pick a starting sample.
 
 Read this alongside [`llms.txt`](./llms.txt). Keep everything factual - no
 invented endpoints, events, or fields. Every claim below was checked against the
-samples' code and the published SDK type definitions on **2026-12-22**; when in
+samples' code and the published SDK type definitions on **2026-12-23**; when in
 doubt, the sample's own `package.json` / `requirements.txt` and the installed
 SDK's `.d.ts` files win over this page.
 
-## SDK release lines (checked 2026-12-22)
+## SDK release lines (checked 2026-12-23)
 
 | Package | Samples pin | Current release | Where |
 |---|---|---|---|
-| `@vonpay/checkout-node` | `^4.13.0` (lockfiles `4.13.0`) | `4.17.0` | npm - Node / TypeScript server SDK |
-| `vonpay-checkout` | `>=4.7,<5` | `4.17.0` | PyPI - Python server SDK (Python 3.9+) |
-| `@vonpay/checkout-mcp` | `^6.10.0` (lockfile `6.10.0`) | `8.1.0` | npm - MCP server (`agent-mcp` sample, built and checked on the 6.x line; the pinned `6.10.0` registers 35 tools, including payment reports, subscription changes, subscription products and a subscription's payment tries; `VONPAY_MCP_TOOLS=read` registers only the 14 tools that read, and the sample's config starts with it set and the version pinned (`@vonpay/checkout-mcp@6.10.0`); remove it or set it to `all` for the other tools, which on a sandbox key run with no approval prompt; on a live key every money action and subscription change waits for a person's approval in the MCP host's prompt) |
+| `@vonpay/checkout-node` | `^4.17.0` (lockfiles `4.17.0`) | `4.17.0` | npm - Node / TypeScript server SDK |
+| `vonpay-checkout` | `>=4.17,<5` | `4.17.0` | PyPI - Python server SDK (Python 3.9+) |
+| `@vonpay/checkout-mcp` | `^8.1.0` (lockfile `8.1.0`) | `8.1.0` | npm - MCP server (`agent-mcp` sample, built and checked on the 8.x line; the pinned `8.1.0` registers 35 tools, including payment reports, subscription changes, subscription products and a subscription's payment tries; `VONPAY_MCP_TOOLS=read` registers only the 14 tools that read, and the sample's config starts with it set and the version pinned (`@vonpay/checkout-mcp@8.1.0`); remove it or set it to `all` for the other tools, which on a sandbox key run with no approval prompt; on a live key every money action and subscription change waits for a person's approval in the MCP host's prompt; in the pinned `8.1.0` a live charge on a saved card also needs the `buyerId` the card was saved with and a live refund needs `amount`, or the call is refused before the person is asked, and a live key is sent to a `VONPAY_BASE_URL` that is not a Von Payments host only when `VONPAY_ALLOW_CUSTOM_BASE_URL=1` and `VONPAY_CUSTOM_BASE_URL_CONFIRM` (set to exactly that URL) are both set) |
 | `@vonpay/checkout-cli` | not pinned by any sample | `0.27.0` | npm - CLI |
 | `@vonpay/test-cards` | not pinned by any sample | `0.2.1` | npm - the sandbox test cards as data |
 | `vora.js` | CDN only; `checkout-embedded` and `funnel-one-click-node` pin `https://js.vonpay.com/v1.54.1/vora.js` with its integrity hash (the auto-updating `/v1/` channel is a stated alternative, not the default) | published builds and hashes in `https://js.vonpay.com/integrity.json` | browser SDK for embedded card fields - **no npm package** |
@@ -116,7 +116,7 @@ Rules of thumb:
      nothing was blocked. Review that window's payments and hold fulfilment of
      approved ones you do not recognise.
    - the five `subscription.*` events (typed from SDK 4.4.0; every Node
-     sample pins `^4.13.0`).
+     sample pins `^4.17.0`).
 
    `webhooks-node` handles `charge.succeeded` / `charge.failed` /
    `charge.refunded` / `refund.failed` (hosted checkout + refunds) and the five
@@ -334,7 +334,7 @@ Rules of thumb:
    shows different test cards for their sandbox, those win. The same list is
    published as data in `@vonpay/test-cards`, and the MCP server's
    `vonpay_checkout_list_test_cards` tool returns it (in
-   `@vonpay/checkout-mcp` 6.10.0, which the sample pins).
+   `@vonpay/checkout-mcp` 8.1.0, which the sample pins).
 
 ## What the 4.x types cover
 
@@ -407,14 +407,24 @@ reintroduce them.
   webhook or read the session. A 503 is retried with the same key.
 - `VON_PAY_BASE_URL` is the Von Payments API host. It is optional: leave it
   unset for `https://checkout.vonpay.com`, which serves live and test keys.
-  Your app's own public address is a different setting: `BASE_URL` in
-  `checkout-express`, `checkout-flask` and `platform-integrator-nextjs`, and
-  `NEXT_PUBLIC_BASE_URL` in `checkout-nextjs` and `checkout-paybylink-nextjs`;
-  `payment-intents-3ds` and `funnel-one-click-node` take the return address
-  as `VON_PAY_RETURN_URL`. Inside `payment-intents-node`, `saved-cards-mit` and
-  `payment-intents-python`, a constant named `BASE_URL` holds the API host
-  (read from `VON_PAY_BASE_URL`), not the app's address. Never put your app's
-  address in `VON_PAY_BASE_URL`: your secret key is sent there.
+  Your app's own public address is a different setting, `APP_URL`, in
+  `checkout-express`, `checkout-flask`, `checkout-nextjs`,
+  `checkout-paybylink-nextjs` and `platform-integrator-nextjs`. An old
+  name (`BASE_URL`, `NEXT_PUBLIC_BASE_URL`) set without `APP_URL` is refused
+  with a message to rename it: `checkout-express` and `checkout-flask` do not
+  start, and the Next.js samples refuse each request that needs the address.
+  `payment-intents-node`, `payment-intents-3ds`,
+  `payment-intents-python`, `saved-cards-mit` and `funnel-one-click-node` take
+  the address the bank's 3-D Secure page sends the buyer back to as
+  `VON_PAY_RETURN_URL`. Inside `saved-cards-mit`, a constant named `BASE_URL`
+  holds the API host (read from `VON_PAY_BASE_URL`), not the app's address.
+  Never put your app's address in `VON_PAY_BASE_URL`: your secret key is sent
+  there.
+- Keep the hosted-checkout address check. `checkout-express`,
+  `checkout-flask`, `checkout-nextjs`, `checkout-paybylink-nextjs` and
+  `platform-integrator-nextjs` send the buyer to the session's checkout
+  address only when it is `https` on the hosted checkout's host, with no user
+  name or password in it. Any other address is refused, never followed.
 - The Node SDK sends the API version `2026-04-14` (4.13.0 to 4.17.0) unless
   you pass `apiVersion`. The API honours only `2026-04-14` today and serves
   any other value as `2026-04-14` with no error (the SDK's own source comment,

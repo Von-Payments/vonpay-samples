@@ -2,13 +2,13 @@
 
 > Machine-readable index for AI agents integrating the Von Payments Checkout API.
 > Runnable, copy-pasteable sample apps live in this repo. Factual only.
-> Checked against the samples' code and the published SDK types on 2026-12-22.
+> Checked against the samples' code and the published SDK types on 2026-12-23.
 
-## SDK release lines (checked 2026-12-22)
+## SDK release lines (checked 2026-12-23)
 
-- @vonpay/checkout-node - samples pin ^4.13.0 (lockfiles 4.13.0); current 4.17.0 (npm)  # Node / TypeScript server SDK
-- vonpay-checkout - samples pin >=4.7,<5; current 4.17.0 (PyPI)                     # Python server SDK; Python 3.9+
-- @vonpay/checkout-mcp - sample pins ^6.10.0 (lockfile 6.10.0); current 8.1.0 (npm)  # MCP server for AI-agent runtimes; the sample is built and checked on the 6.x line; the pinned 6.10.0 registers 35 tools incl. payment reports, subscription changes, subscription products and payment tries; VONPAY_MCP_TOOLS=read registers only the 14 read tools (the sample config starts with it set and pins @vonpay/checkout-mcp@6.10.0; remove it or set it to all for the other tools, which on a sandbox key run with no approval prompt); live-key money actions need a person's approval
+- @vonpay/checkout-node - samples pin ^4.17.0 (lockfiles 4.17.0); current 4.17.0 (npm)  # Node / TypeScript server SDK
+- vonpay-checkout - samples pin >=4.17,<5; current 4.17.0 (PyPI)                     # Python server SDK; Python 3.9+
+- @vonpay/checkout-mcp - sample pins ^8.1.0 (lockfile 8.1.0); current 8.1.0 (npm)  # MCP server for AI-agent runtimes; the sample is built and checked on the 8.x line; the pinned 8.1.0 registers 35 tools incl. payment reports, subscription changes, subscription products and payment tries; VONPAY_MCP_TOOLS=read registers only the 14 read tools (the sample config starts with it set and pins @vonpay/checkout-mcp@8.1.0; remove it or set it to all for the other tools, which on a sandbox key run with no approval prompt); live-key money actions need a person's approval; in the pinned 8.1.0 a live saved-card charge needs the buyerId the card was saved with and a live refund needs amount (refused before the person is asked), and a live key goes to a non-Von Payments VONPAY_BASE_URL only with both VONPAY_ALLOW_CUSTOM_BASE_URL=1 and VONPAY_CUSTOM_BASE_URL_CONFIRM set to that exact URL
 - @vonpay/checkout-cli - not pinned by any sample; current 0.27.0 (npm)            # CLI for ad-hoc testing / agent tool use
 - @vonpay/test-cards - not pinned by any sample; current 0.2.1 (npm)               # the sandbox test cards as data
 - vora.js - CDN only; checkout-embedded and funnel-one-click-node pin https://js.vonpay.com/v1.54.1/vora.js with its integrity hash (the auto-updating /v1/ channel is a stated alternative, not the default) (builds + hashes: https://js.vonpay.com/integrity.json)  # browser SDK for embedded card fields; NO npm package
@@ -81,7 +81,7 @@ assuming. "Current" above is a point-in-time reading.
    merchant dashboard lists it), payment_method.attached (not selectable yet),
    merchant.card_testing_suspected (live only; an alert, nothing was blocked;
    hold fulfilment of approved payments you do not recognise), and the five
-   subscription.* events (typed from SDK 4.4.0; every Node sample pins ^4.13.0).
+   subscription.* events (typed from SDK 4.4.0; every Node sample pins ^4.17.0).
    webhooks-node handles charge.* + refund.failed (hosted checkout / refunds)
    and the five subscription.* events; payment-intents-3ds confirms the
    terminal state from payment_intent.succeeded / payment_intent.failed and
@@ -247,7 +247,7 @@ assuming. "Current" above is a point-in-time reading.
    can pause for 3-D Secure. If the dashboard shows different test cards for
    the sandbox, use those. Same list as data: @vonpay/test-cards; from an
    agent: the MCP vonpay_checkout_list_test_cards tool (in
-   @vonpay/checkout-mcp 6.10.0, which the sample pins).
+   @vonpay/checkout-mcp 8.1.0, which the sample pins).
 
 6. Amounts are minor units.
    Never divide or multiply by 100 (JPY has 0 decimals, KWD has 3). Use the
@@ -264,14 +264,20 @@ assuming. "Current" above is a point-in-time reading.
    your own sign-in before deploying.
    VON_PAY_BASE_URL is the Von Payments API host (optional; unset means
    https://checkout.vonpay.com, for live and test keys). Your app's own
-   address is a different setting: BASE_URL in checkout-express,
-   checkout-flask and platform-integrator-nextjs, NEXT_PUBLIC_BASE_URL in
-   checkout-nextjs and checkout-paybylink-nextjs; payment-intents-3ds and
-   funnel-one-click-node take the return address as VON_PAY_RETURN_URL.
-   Inside payment-intents-node, saved-cards-mit and payment-intents-python a
-   constant named BASE_URL holds the API host (from VON_PAY_BASE_URL), not
-   the app's address. Never put your app's address in VON_PAY_BASE_URL: your
-   secret key is sent there.
+   address is a different setting, APP_URL, in checkout-express,
+   checkout-flask, checkout-nextjs, checkout-paybylink-nextjs and
+   platform-integrator-nextjs; an old name (BASE_URL, NEXT_PUBLIC_BASE_URL)
+   set without APP_URL is refused with a message to rename it (express and
+   flask do not start; the Next.js samples refuse each request that needs
+   it). payment-intents-node,
+   payment-intents-3ds, payment-intents-python, saved-cards-mit and
+   funnel-one-click-node take the 3-D Secure return address as
+   VON_PAY_RETURN_URL. Inside saved-cards-mit a constant named BASE_URL holds
+   the API host (from VON_PAY_BASE_URL), not the app's address. Never put your
+   app's address in VON_PAY_BASE_URL: your secret key is sent there.
+   Those five hosted-checkout samples send the buyer to the session's checkout
+   address only when it is https on the hosted checkout's host with no user
+   name or password; any other address is refused, never followed.
 
 8. A failed charge is not always "not charged".
    It moved no money ONLY when the API answered a 4xx other than 408, 409 or
