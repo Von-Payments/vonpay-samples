@@ -118,7 +118,7 @@ async function main() {
   }
 
   // Two latches keep Pay from coming back when it must not:
-  // - `busy` while a submit is in flight: a card "change" or "ready" event
+  // - `busy` while a submit is in flight: a card "change" event
   //   must not re-enable Pay and start a second submit meanwhile.
   // - `placed` once a payment is placed (charged, held, waiting on the bank,
   //   or of unknown outcome). It is never cleared on this page, so no later
@@ -133,10 +133,9 @@ async function main() {
     payButton.textContent = text;
   }
 
-  // Enable Pay once the field is ready; gate it on validity as they type.
-  card.on("ready", () => {
-    if (!busy && !placed) payButton.disabled = false;
-  });
+  // Turn Pay on when a whole card is in the form. Not on "ready": the form can
+  // still be loading then, and a payment sent too early is lost or refused.
+  // After an error that allows another try, resetButton() turns it on again.
   card.on("change", (event) => {
     if (!busy && !placed) payButton.disabled = !event.complete;
   });
